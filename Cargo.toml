@@ -34,3 +34,7 @@ protobuf-codegen = "3.7"
 # Remote ESP-IDF components (managed by idf component manager)
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/mdns", version = "1.4" }
+
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_h264", version = "1.3.0" }
+bindings_header = "src/esp_h264_bindings.h"
