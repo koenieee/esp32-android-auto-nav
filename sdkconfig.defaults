@@ -1,0 +1,60 @@
+# ESP-IDF sdkconfig defaults for Android Auto Nav Head Unit
+# Target: ESP32-S3, WT32-SC01 Plus
+
+# Main task stack — needs to be large for TLS + protobuf
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
+
+# PSRAM (8MB on WT32-SC01 Plus — quad SPI, NOT octal)
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_80M=y
+# Use MALLOC mode: regular malloc() falls back to PSRAM when internal SRAM is full.
+# This is critical because Rust's Vec/String use malloc, not heap_caps_malloc.
+CONFIG_SPIRAM_USE_MALLOC=y
+# Allocations <= 4KB stay in fast internal SRAM; larger ones go to PSRAM automatically
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+# Reserve some internal memory for DMA/stack (default is fine but be explicit)
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+
+# Flash (16MB on WT32-SC01 Plus)
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+
+# Bluetooth — BLE only (ESP32-S3 does NOT support Bluetooth Classic)
+# Android Auto wireless pairing via BT SPP is not available on this SoC.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLE_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+
+# WiFi — required for Android Auto data transport
+CONFIG_ESP_WIFI_ENABLED=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32
+
+# H.264 software decoder (esp_h264 component)
+# Dual-task decoder for better FPS on ESP32-S3
+CONFIG_ESP_H264_DECODER_IRAM=1
+CONFIG_ESP_H264_DUAL_TASK=1
+
+# TLS — mbedtls for Android Auto TLS handshake
+CONFIG_MBEDTLS_TLS_CLIENT=y
+CONFIG_MBEDTLS_TLS_SERVER=y
+CONFIG_MBEDTLS_SSL_ALPN=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+CONFIG_MBEDTLS_HARDWARE_AES=y
+CONFIG_MBEDTLS_HARDWARE_SHA=y
+CONFIG_MBEDTLS_KEY_EXCHANGE_RSA=y
+
+# TCP/IP
+CONFIG_LWIP_MAX_SOCKETS=10
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=8192
+CONFIG_LWIP_TCP_WND_DEFAULT=8192
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+
+# Logging
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# mDNS — for Android Auto service discovery (_androidauto._tcp)
+CONFIG_MDNS_MAX_SERVICES=4

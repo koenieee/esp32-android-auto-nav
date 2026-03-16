@@ -1,0 +1,36 @@
+[package]
+name = "esp32-android-auto-nav"
+description = "Android Auto navigation-only head unit for ESP32-S3 (WT32-SC01 Plus)"
+version = "0.1.0"
+edition = "2021"
+resolver = "2"
+rust-version = "1.82"
+license = "LGPL-3.0-or-later"
+
+[dependencies]
+# ESP-IDF bindings (versions matched to ESP-IDF v5.5.1 in idf-rust:all_latest container)
+esp-idf-svc = { version = "0.52", features = ["alloc"] }
+esp-idf-hal = "0.46"
+esp-idf-sys = { version = "0.37", features = ["binstart"] }
+embedded-svc = "0.29"
+
+# Serialization / Protocol
+protobuf = "3.7"
+serde = { version = "1.0", features = ["derive"] }
+
+# Error handling
+anyhow = "1.0"
+
+# Logging
+log = "0.4"
+
+# Bitfield for frame headers (reused from upstream)
+bitfield = "0.19"
+
+[build-dependencies]
+embuild = "0.33"
+protobuf-codegen = "3.7"
+
+# Remote ESP-IDF components (managed by idf component manager)
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/mdns", version = "1.4" }

@@ -1,0 +1,7 @@
+# Add this to .gitignore
+target/
+Cargo.lock
+.embuild/
+sdkconfig
+sdkconfig.old
+build/
