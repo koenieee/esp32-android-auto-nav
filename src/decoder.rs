@@ -143,73 +143,29 @@ impl Default for DecoderConfig {
 /// H.264 decoder backed by the espressif/esp_h264 C component (v1.3.0).
 ///
 /// Lifecycle: `new()` creates and opens the decoder once.
-/// Each `decode()` call feeds one NAL unit and returns an RGB565 frame
-/// when a complete image frame is ready (IDR/P).  SPS/PPS/SEI NALs return
-/// `Ok(None)` — that is normal and expected at stream start.
+/// Each `decode_into()` call feeds one NAL unit and writes the decoded
+/// RGB565 frame directly into a caller-provided buffer (e.g. a VideoFrame).
+/// SPS/PPS/SEI NALs return `Ok(false)` — that is normal at stream start.
 ///
 /// The decoder's output I420 buffer is managed internally by the C library.
-/// Only the RGB565 output framebuffer is allocated here (in PSRAM).
+/// No intermediate RGB565 buffer is allocated — the caller owns the output.
 pub struct H264Decoder {
     config: DecoderConfig,
     /// esp_h264 decoder handle (opaque C pointer)
     handle: ffi::EspH264DecHandle,
-    /// Output RGB565 framebuffer (480×320 × 2 bytes) — in PSRAM
-    rgb565_buf: PsramBuf,
     /// Total frames that produced image output
     frames_decoded: u64,
     /// Bytes of H.264 data received (for the periodic log in session.rs)
     total_bytes_fed: usize,
 }
 
-/// A buffer allocated in PSRAM via heap_caps_malloc.
-struct PsramBuf {
-    ptr: *mut u8,
-    capacity: usize,
-}
-
-impl PsramBuf {
-    fn new(size: usize) -> Result<Self> {
-        let ptr = unsafe {
-            esp_idf_sys::heap_caps_malloc(size, esp_idf_sys::MALLOC_CAP_SPIRAM)
-        };
-        if ptr.is_null() {
-            let free = unsafe { esp_idf_sys::esp_get_free_heap_size() };
-            bail!(
-                "PSRAM alloc failed: {} KB requested, {} KB free heap",
-                size / 1024,
-                free / 1024,
-            );
-        }
-        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size); }
-        Ok(Self { ptr: ptr as *mut u8, capacity: size })
-    }
-
-    fn as_u16_slice(&self, pixel_count: usize) -> &[u16] {
-        unsafe { std::slice::from_raw_parts(self.ptr as *const u16, pixel_count) }
-    }
-
-    fn as_u16_mut_slice(&mut self, pixel_count: usize) -> &mut [u16] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u16, pixel_count) }
-    }
-}
-
-impl Drop for PsramBuf {
-    fn drop(&mut self) {
-        unsafe { esp_idf_sys::heap_caps_free(self.ptr as *mut std::ffi::c_void); }
-    }
-}
-
 impl H264Decoder {
     /// Create and open a new software H.264 decoder.
     ///
-    /// Calls `esp_h264_dec_sw_new` + `esp_h264_dec_open`.  Allocates only
-    /// the RGB565 output framebuffer in PSRAM; all I420 buffers are managed
-    /// internally by the C component.
+    /// Calls `esp_h264_dec_sw_new` + `esp_h264_dec_open`.  No RGB565
+    /// buffer is allocated — the caller provides the output buffer
+    /// via `decode_into()`.
     pub fn new(config: DecoderConfig) -> Result<Self> {
-        let rgb565_size = (config.target_width * config.target_height * 2) as usize;
-        let rgb565_buf = PsramBuf::new(rgb565_size)
-            .context("allocating RGB565 output buffer in PSRAM")?;
-
         let cfg = ffi::EspH264DecCfg {
             pic_type: ffi::ESP_H264_RAW_FMT_I420,
         };
@@ -230,35 +186,115 @@ impl H264Decoder {
             esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_SPIRAM)
         };
         log::info!(
-            "H.264 decoder ready: {}×{} → {}×{}, RGB565 {}KB in PSRAM, {} KB PSRAM free",
+            "H.264 decoder ready: {}×{} → {}×{}, {} KB PSRAM free",
             config.source_width, config.source_height,
             config.target_width, config.target_height,
-            rgb565_size / 1024,
             free_psram / 1024,
         );
 
         Ok(Self {
             config,
             handle,
-            rgb565_buf,
             frames_decoded: 0,
             total_bytes_fed: 0,
         })
     }
 
-    /// Feed one H.264 NAL unit from Android Auto and decode it.
+    /// Feed one H.264 NAL unit and decode directly into the caller's buffer.
     ///
-    /// Returns `Ok(Some(rgb565))` when an image frame was decoded (IDR or P).
-    /// Returns `Ok(None)` for SPS / PPS / SEI NALs — this is expected and
+    /// Returns `Ok(true)` when an image frame was decoded (IDR or P).
+    /// Returns `Ok(false)` for SPS / PPS / SEI NALs — this is expected and
     /// normal at the start of a stream.
     ///
-    /// The returned slice is valid until the next call to `decode()`.
-    pub fn decode(&mut self, h264_data: &[u8]) -> Result<Option<&[u16]>> {
+    /// The `rgb565_out` buffer must be at least `target_width * target_height`
+    /// pixels. This avoids allocating an intermediate 300KB PSRAM buffer.
+    pub fn decode_into(&mut self, h264_data: &[u8], rgb565_out: &mut [u16]) -> Result<bool> {
         self.total_bytes_fed += h264_data.len();
 
-        // Build input frame pointing directly at the caller's slice.
-        // The C API reads (does not write) this buffer, so casting away
-        // const is safe for the duration of the synchronous FFI call.
+        let mut in_frame = ffi::EspH264DecInFrame {
+            raw_data: ffi::EspH264Pkt {
+                buffer: h264_data.as_ptr() as *mut u8,
+                len: h264_data.len() as u32,
+            },
+            consume: 0,
+            dts: 0,
+            pts: 0,
+        };
+        let mut out_frame = ffi::EspH264DecOutFrame {
+            frame_type: -1,
+            outbuf: core::ptr::null_mut(),
+            out_size: 0,
+            dts: 0,
+            pts: 0,
+        };
+
+        let ret = unsafe {
+            ffi::esp_h264_dec_process(self.handle, &mut in_frame, &mut out_frame)
+        };
+        if ret != ffi::ESP_H264_ERR_OK {
+            log::warn!("esp_h264_dec_process error: {}", ret);
+            return Ok(false);
+        }
+
+        // SPS / PPS / SEI — no image data, completely normal
+        if out_frame.out_size == 0 || out_frame.outbuf.is_null() {
+            return Ok(false);
+        }
+
+        // outbuf points to component-owned I420 data, valid until next call
+        let i420 = unsafe {
+            core::slice::from_raw_parts(out_frame.outbuf, out_frame.out_size as usize)
+        };
+
+        // If caller passed an empty buffer (discard mode), skip conversion
+        if rgb565_out.is_empty() {
+            self.frames_decoded += 1;
+            return Ok(true);
+        }
+
+        i420_to_rgb565_downscale(
+            i420,
+            self.config.source_width,
+            self.config.source_height,
+            rgb565_out,
+            self.config.target_width,
+            self.config.target_height,
+        );
+
+        self.frames_decoded += 1;
+        if self.frames_decoded % 30 == 1 {
+            let free_psram = unsafe {
+                esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_SPIRAM)
+            };
+            let free_internal = unsafe {
+                esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_INTERNAL)
+            };
+            log::info!(
+                "🎬 Frame #{} decoded ({}×{} I420 → {}×{} RGB565, {} KB fed, PSRAM {}KB free, DRAM {}KB free)",
+                self.frames_decoded,
+                self.config.source_width, self.config.source_height,
+                self.config.target_width, self.config.target_height,
+                self.total_bytes_fed / 1024,
+                free_psram / 1024,
+                free_internal / 1024,
+            );
+        }
+
+        Ok(true)
+    }
+
+    /// Decode one H.264 NAL unit and return a pointer to the raw I420 output.
+    ///
+    /// Returns `Ok(Some((ptr, len)))` when an image frame was decoded.
+    /// Returns `Ok(None)` for SPS / PPS / SEI NALs.
+    ///
+    /// # Safety contract
+    /// The returned pointer is component-owned and valid ONLY until the next
+    /// `decode_raw` / `decode_into` call. The caller must consume the data
+    /// before calling any other decode method.
+    pub fn decode_raw(&mut self, h264_data: &[u8]) -> Result<Option<(*const u8, usize)>> {
+        self.total_bytes_fed += h264_data.len();
+
         let mut in_frame = ffi::EspH264DecInFrame {
             raw_data: ffi::EspH264Pkt {
                 buffer: h264_data.as_ptr() as *mut u8,
@@ -284,40 +320,12 @@ impl H264Decoder {
             return Ok(None);
         }
 
-        // SPS / PPS / SEI — no image data, completely normal
         if out_frame.out_size == 0 || out_frame.outbuf.is_null() {
             return Ok(None);
         }
 
-        // outbuf points to component-owned I420 data, valid until next call
-        let i420 = unsafe {
-            core::slice::from_raw_parts(out_frame.outbuf, out_frame.out_size as usize)
-        };
-
-        let pixels = (self.config.target_width * self.config.target_height) as usize;
-        let rgb565 = self.rgb565_buf.as_u16_mut_slice(pixels);
-
-        i420_to_rgb565_downscale(
-            i420,
-            self.config.source_width,
-            self.config.source_height,
-            rgb565,
-            self.config.target_width,
-            self.config.target_height,
-        );
-
         self.frames_decoded += 1;
-        if self.frames_decoded % 30 == 1 {
-            log::info!(
-                "🎬 Frame #{} decoded ({}×{} I420 → {}×{} RGB565, {} KB fed total)",
-                self.frames_decoded,
-                self.config.source_width, self.config.source_height,
-                self.config.target_width, self.config.target_height,
-                self.total_bytes_fed / 1024,
-            );
-        }
-
-        Ok(Some(self.rgb565_buf.as_u16_slice(pixels)))
+        Ok(Some((out_frame.outbuf as *const u8, out_frame.out_size as usize)))
     }
 
     /// Total image frames decoded successfully.
@@ -325,6 +333,10 @@ impl H264Decoder {
 
     /// Total bytes of H.264 data fed so far (used for logging in session.rs).
     pub fn nal_len(&self) -> usize { self.total_bytes_fed }
+
+    /// Source video dimensions (what Android Auto sends).
+    pub fn source_width(&self) -> u32 { self.config.source_width }
+    pub fn source_height(&self) -> u32 { self.config.source_height }
 
     /// Output framebuffer dimensions (width, height).
     pub fn output_dimensions(&self) -> (u32, u32) {
@@ -348,17 +360,63 @@ impl Drop for H264Decoder {
 // I420 → RGB565 conversion with nearest-neighbor downscaling
 // ---------------------------------------------------------------------------
 
+// YUV→RGB565 lookup tables.  Precomputed once, reused every frame.
+// These replace per-pixel multiply + clamp with a single table lookup.
+//
+// For each of the 256 possible Y/U/V byte values, we precompute the
+// partial contribution to R, G, B scaled to 16-bit fixed-point.
+// At conversion time:  r = Y_R[y] + V_R[v]  (then clamp and shift)
+//
+// Table sizes: 4 tables × 256 entries × 4 bytes = 4 KB total.
+
+use std::sync::OnceLock;
+
+struct YuvLut {
+    y_r: [i16; 256],   // Y contribution to R (and B) — just Y itself
+    v_r: [i16; 256],   // V contribution to R:  1.370705 * (V-128)
+    uv_g: [i16; 512],  // combined U+V contribution to G (indexed by u*256+v would be huge)
+    u_b: [i16; 256],   // U contribution to B:  1.732446 * (U-128)
+    // For G we precompute per-UV pair: -0.698001*(V-128) - 0.337633*(U-128)
+    // But that's 64K entries. Instead store components separately:
+    v_g: [i16; 256],   // V contribution to G: -0.698001 * (V-128)
+    u_g: [i16; 256],   // U contribution to G: -0.337633 * (U-128)
+}
+
+static YUV_LUT: OnceLock<YuvLut> = OnceLock::new();
+
+fn get_yuv_lut() -> &'static YuvLut {
+    YUV_LUT.get_or_init(|| {
+        let mut lut = YuvLut {
+            y_r: [0; 256],
+            v_r: [0; 256],
+            uv_g: [0; 512],  // unused, kept for alignment
+            u_b: [0; 256],
+            v_g: [0; 256],
+            u_g: [0; 256],
+        };
+        for i in 0..256 {
+            lut.y_r[i] = i as i16;
+            let v = i as i16 - 128;
+            let u = i as i16 - 128;
+            lut.v_r[i] = ((351 * v as i32) >> 8) as i16;
+            lut.v_g[i] = ((179 * v as i32) >> 8) as i16;  // positive; subtracted later
+            lut.u_g[i] = ((86 * u as i32) >> 8) as i16;   // positive; subtracted later
+            lut.u_b[i] = ((443 * u as i32) >> 8) as i16;
+        }
+        lut
+    })
+}
+
+/// Clamp to [0,255] without branching, then return as u16.
+#[inline(always)]
+fn clamp8(v: i16) -> u16 {
+    v.max(0).min(255) as u16
+}
+
 /// Convert I420 (YUV 4:2:0 planar) to RGB565 with nearest-neighbor downscaling.
 ///
-/// I420 layout:
-///   Y plane: src_w × src_h bytes (one byte per pixel)
-///   U plane: (src_w/2) × (src_h/2) bytes
-///   V plane: (src_w/2) × (src_h/2) bytes
-///
-/// RGB565 layout: 16-bit per pixel, [RRRRRGGG_GGGBBBBB]
-///
-/// Nearest-neighbor scaling maps each output pixel to the closest input pixel,
-/// which is fast and sufficient for a 480×320 embedded display.
+/// Optimized for ESP32-S3: uses precomputed LUTs, processes 2 pixels per UV pair
+/// when possible, and minimizes cache pressure by scanning linearly.
 pub fn i420_to_rgb565_downscale(
     i420: &[u8],
     src_w: u32,
@@ -367,6 +425,7 @@ pub fn i420_to_rgb565_downscale(
     dst_w: u32,
     dst_h: u32,
 ) {
+    let lut = get_yuv_lut();
     let y_plane = &i420[..(src_w * src_h) as usize];
     let u_offset = (src_w * src_h) as usize;
     let v_offset = u_offset + (src_w * src_h / 4) as usize;
@@ -375,7 +434,6 @@ pub fn i420_to_rgb565_downscale(
     let uv_stride = (src_w / 2) as usize;
 
     // Precompute horizontal and vertical mapping tables
-    // This avoids repeated division in the inner loop
     let x_map: Vec<u32> = (0..dst_w)
         .map(|dx| dx * src_w / dst_w)
         .collect();
@@ -383,28 +441,26 @@ pub fn i420_to_rgb565_downscale(
         .map(|dy| dy * src_h / dst_h)
         .collect();
 
-    for dy in 0..dst_h {
-        let src_y = y_map[dy as usize];
-        let dst_row_offset = (dy * dst_w) as usize;
-        let y_row_offset = (src_y * src_w) as usize;
-        let uv_row = (src_y / 2) as usize;
+    for dy in 0..dst_h as usize {
+        let src_y = y_map[dy] as usize;
+        let dst_off = dy * dst_w as usize;
+        let y_off = src_y * src_w as usize;
+        let uv_row = src_y / 2;
+        let uv_off = uv_row * uv_stride;
 
-        for dx in 0..dst_w {
-            let src_x = x_map[dx as usize];
+        for dx in 0..dst_w as usize {
+            let src_x = x_map[dx] as usize;
+            let uv_x = src_x / 2;
 
-            // Fetch YUV values
-            let y_val = y_plane[y_row_offset + src_x as usize] as i32;
-            let u_val = u_plane[uv_row * uv_stride + (src_x / 2) as usize] as i32 - 128;
-            let v_val = v_plane[uv_row * uv_stride + (src_x / 2) as usize] as i32 - 128;
+            let y_val = lut.y_r[y_plane[y_off + src_x] as usize];
+            let u_idx = u_plane[uv_off + uv_x] as usize;
+            let v_idx = v_plane[uv_off + uv_x] as usize;
 
-            // YUV → RGB (BT.601 standard, integer math)
-            let r = (y_val + ((351 * v_val) >> 8)).clamp(0, 255) as u16;
-            let g = (y_val - ((179 * v_val + 86 * u_val) >> 8)).clamp(0, 255) as u16;
-            let b = (y_val + ((443 * u_val) >> 8)).clamp(0, 255) as u16;
+            let r = clamp8(y_val + lut.v_r[v_idx]);
+            let g = clamp8(y_val - lut.v_g[v_idx] - lut.u_g[u_idx]);
+            let b = clamp8(y_val + lut.u_b[u_idx]);
 
-            // Pack RGB565: RRRRR_GGGGGG_BBBBB
-            rgb565[dst_row_offset + dx as usize] =
-                ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+            rgb565[dst_off + dx] = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
         }
     }
 }
@@ -418,6 +474,71 @@ pub fn i420_to_rgb565(
     rgb565: &mut [u16],
 ) {
     i420_to_rgb565_downscale(i420, width, height, rgb565, width, height);
+}
+
+/// Convert a horizontal strip of I420 to RGB565 with nearest-neighbor downscaling.
+///
+/// Only processes output rows `[dst_y_start .. dst_y_start + strip_h)` and writes
+/// them into `out[0 .. dst_w * strip_h]`.  Designed for direct-to-DMA conversion:
+/// the caller provides an SRAM DMA staging buffer as `out`, so no PSRAM intermediate
+/// is needed.
+///
+/// Uses unsafe pointer arithmetic + `get_unchecked` to eliminate bounds checks
+/// in the hot inner loop — measurably faster on ESP32-S3.
+pub fn i420_to_rgb565_strip(
+    i420: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    dst_y_start: u32,
+    strip_h: u32,
+    out: &mut [u16],
+) {
+    let lut = get_yuv_lut();
+    let src_pixels = (src_w * src_h) as usize;
+    let y_plane = i420.as_ptr();
+    let u_plane = unsafe { y_plane.add(src_pixels) };
+    let v_plane = unsafe { u_plane.add(src_pixels / 4) };
+    let uv_stride = (src_w / 2) as usize;
+    let dst_w_us = dst_w as usize;
+
+    // Precompute horizontal source-x mapping on stack (max 480 for our display)
+    let mut x_map = [0u16; 480];
+    for dx in 0..dst_w_us.min(480) {
+        x_map[dx] = (dx as u32 * src_w / dst_w) as u16;
+    }
+
+    for dy_local in 0..strip_h as usize {
+        let dy = dst_y_start as usize + dy_local;
+        if dy >= dst_h as usize {
+            break;
+        }
+
+        let src_y = (dy as u32 * src_h / dst_h) as usize;
+        let y_row = unsafe { y_plane.add(src_y * src_w as usize) };
+        let uv_row_off = (src_y / 2) * uv_stride;
+        let u_row = unsafe { u_plane.add(uv_row_off) };
+        let v_row = unsafe { v_plane.add(uv_row_off) };
+        let out_off = dy_local * dst_w_us;
+
+        for dx in 0..dst_w_us {
+            unsafe {
+                let src_x = *x_map.get_unchecked(dx) as usize;
+                let uv_x = src_x >> 1;
+
+                let y_val = *lut.y_r.get_unchecked(*y_row.add(src_x) as usize);
+                let u_idx = *u_row.add(uv_x) as usize;
+                let v_idx = *v_row.add(uv_x) as usize;
+
+                let r = clamp8(y_val + *lut.v_r.get_unchecked(v_idx));
+                let g = clamp8(y_val - *lut.v_g.get_unchecked(v_idx) - *lut.u_g.get_unchecked(u_idx));
+                let b = clamp8(y_val + *lut.u_b.get_unchecked(u_idx));
+
+                *out.get_unchecked_mut(out_off + dx) = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

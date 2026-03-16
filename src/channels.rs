@@ -15,6 +15,8 @@ use crate::proto::Wifi;
 // ---------------------------------------------------------------------------
 
 /// Build a video channel descriptor (480p, 30fps).
+/// Always advertise real config — the phone requires a valid video channel.
+/// In nav-only mode, we accept setup but respond UNFOCUSED to prevent streaming.
 pub fn build_video_channel_descriptor(channel_id: ChannelId) -> Wifi::ChannelDescriptor {
     let mut chan = Wifi::ChannelDescriptor::new();
     chan.set_channel_id(channel_id as u32);
@@ -64,6 +66,37 @@ pub fn video_focus_frame(channel_id: ChannelId, focused: bool) -> Frame {
     let t = (Wifi::avchannel_message::Enum::VIDEO_FOCUS_INDICATION as u16).to_be_bytes();
     data.extend_from_slice(&t);
     data.extend_from_slice(&ind.write_to_bytes().unwrap());
+    Frame::new_encrypted(channel_id, data)
+}
+
+/// Build an unsolicited VideoFocusIndication (unrequested=true).
+/// Sent proactively after video setup to kick-start the phone's stream.
+pub fn video_focus_frame_unrequested(channel_id: ChannelId, focused: bool) -> Frame {
+    let mut ind = Wifi::VideoFocusIndication::new();
+    ind.set_focus_mode(if focused {
+        Wifi::video_focus_mode::Enum::FOCUSED
+    } else {
+        Wifi::video_focus_mode::Enum::UNFOCUSED
+    });
+    ind.set_unrequested(true);
+
+    let mut data = Vec::new();
+    let t = (Wifi::avchannel_message::Enum::VIDEO_FOCUS_INDICATION as u16).to_be_bytes();
+    data.extend_from_slice(&t);
+    data.extend_from_slice(&ind.write_to_bytes().unwrap());
+    Frame::new_encrypted(channel_id, data)
+}
+
+/// Build a video setup response frame that rejects the stream.
+pub fn video_setup_fail_frame(channel_id: ChannelId) -> Frame {
+    let mut resp = Wifi::AVChannelSetupResponse::new();
+    resp.set_media_status(Wifi::avchannel_setup_status::Enum::FAIL);
+    resp.set_max_unacked(0);
+
+    let mut data = Vec::new();
+    let t = (Wifi::avchannel_message::Enum::SETUP_RESPONSE as u16).to_be_bytes();
+    data.extend_from_slice(&t);
+    data.extend_from_slice(&resp.write_to_bytes().unwrap());
     Frame::new_encrypted(channel_id, data)
 }
 
@@ -225,7 +258,7 @@ pub fn sensor_start_response_frame(channel_id: ChannelId) -> Frame {
 pub fn sensor_driving_status_frame(channel_id: ChannelId) -> Frame {
     let mut evt = Wifi::SensorEventIndication::new();
     let mut ds = Wifi::DrivingStatus::new();
-    ds.set_status(0); // DrivingStatusEnum::UNRESTRICTED = 0
+    ds.set_status(0); // DrivingStatusEnum::UNRESTRICTED
     evt.driving_status.push(ds);
 
     let mut data = Vec::new();
@@ -273,8 +306,8 @@ pub fn build_input_channel_descriptor(channel_id: ChannelId) -> Wifi::ChannelDes
 
     let mut input = Wifi::InputChannel::new();
     let mut ts_config = Wifi::TouchConfig::new();
-    ts_config.set_width(480);
-    ts_config.set_height(320);
+    ts_config.set_width(800);
+    ts_config.set_height(480);
     input.touch_screen_config = ::protobuf::MessageField::some(ts_config);
 
     chan.input_channel = ::protobuf::MessageField::some(input);

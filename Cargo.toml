@@ -7,6 +7,17 @@ resolver = "2"
 rust-version = "1.82"
 license = "LGPL-3.0-or-later"
 
+[features]
+default = []
+# Build in nav-only mode: no H.264 video decode, only turn-by-turn text.
+# Saves ~300KB+ PSRAM and significant CPU. No esp_h264 component needed.
+nav-only = ["dep:miniz_oxide"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
 [dependencies]
 # ESP-IDF bindings (versions matched to ESP-IDF v5.5.1 in idf-rust:all_latest container)
 esp-idf-svc = { version = "0.52", features = ["alloc"] }
@@ -26,6 +37,9 @@ log = "0.4"
 
 # Bitfield for frame headers (reused from upstream)
 bitfield = "0.19"
+
+# PNG inflate for nav-only turn arrow images (pure Rust, no C deps)
+miniz_oxide = { version = "0.7", optional = true }
 
 [build-dependencies]
 embuild = "0.33"

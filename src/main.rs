@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use esp_idf_hal::peripherals::Peripherals;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
+use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::wifi::{
     AccessPointConfiguration, AuthMethod, BlockingWifi, Configuration, EspWifi,
@@ -31,6 +32,7 @@ mod channels;
 mod common;
 mod config;
 mod control;
+#[cfg(not(feature = "nav-only"))]
 mod decoder;
 mod display;
 mod frame;
@@ -51,12 +53,17 @@ fn main() -> Result<()> {
     esp_idf_svc::log::EspLogger::initialize_default();
 
     log::info!("=== ESP32 Android Auto Navigation Head Unit ===");
+    #[cfg(feature = "nav-only")]
+    log::info!("Mode: NAV-ONLY (turn-by-turn text, no video decode)");
+    #[cfg(not(feature = "nav-only"))]
+    log::info!("Mode: FULL VIDEO (H.264 decode + display)");
 
     // Check PSRAM availability
     let free_psram = unsafe {
         esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_SPIRAM)
     };
     log::info!("PSRAM available: {} KB", free_psram / 1024);
+    #[cfg(not(feature = "nav-only"))]
     if free_psram < 1024 * 1024 {
         log::error!("PSRAM too small or not detected! Need >= 1MB, got {} KB", free_psram / 1024);
     }
@@ -122,28 +129,49 @@ fn main() -> Result<()> {
     // Channel for navigation events → UI thread
     let (nav_tx, nav_rx) = mpsc::channel::<navigation::NavEvent>();
 
-    // Channel for decoded video frames → display thread
-    // Bounded to 1: decoder blocks until display takes the frame.
-    // Frames are 300KB each (PSRAM-backed), so we can't queue many.
-    let (video_tx, video_rx) = mpsc::sync_channel::<session::VideoFrame>(1);
+    // --- Video mode: decode+display thread owns LCD ---
+    #[cfg(not(feature = "nav-only"))]
+    let decode_tx = {
+        // Channel for raw H.264 NAL data → decode+display thread.
+        let (decode_tx, decode_rx) = mpsc::sync_channel::<Vec<u8>>(2);
 
-    // Spawn navigation UI thread
-    let _ui_thread = thread::Builder::new()
-        .name("nav-ui".into())
-        .stack_size(8192)
-        .spawn(move || {
-            nav_ui_loop(nav_rx);
-        })
-        .context("spawning UI thread")?;
+        // Spawn navigation UI thread (log-only in video mode — LCD is owned by video)
+        let _ui_thread = thread::Builder::new()
+            .name("nav-ui".into())
+            .stack_size(8192)
+            .spawn(move || {
+                nav_ui_loop(nav_rx);
+            })
+            .context("spawning UI thread")?;
 
-    // Spawn video display thread — owns the LCD
-    let _video_thread = thread::Builder::new()
-        .name("video-display".into())
-        .stack_size(8192)
-        .spawn(move || {
-            video_display_loop(video_rx, lcd);
-        })
-        .context("spawning video display thread")?;
+        // Spawn decode+display thread — owns both H.264 decoder and LCD.
+        let _decode_display_thread = thread::Builder::new()
+            .name("decode-display".into())
+            .stack_size(16384)
+            .spawn(move || {
+                decode_display_loop(decode_rx, lcd);
+            })
+            .context("spawning decode+display thread")?;
+
+        decode_tx
+    };
+
+    // --- Nav-only mode: nav UI thread owns LCD, no video ---
+    #[cfg(feature = "nav-only")]
+    let decode_tx = {
+        // Spawn nav UI thread — owns the LCD and renders turn-by-turn text
+        let _ui_thread = thread::Builder::new()
+            .name("nav-ui".into())
+            .stack_size(16384)
+            .spawn(move || {
+                nav_ui_render_loop(nav_rx, lcd);
+            })
+            .context("spawning nav UI thread")?;
+
+        // Dummy decode channel — session will skip video data
+        let (decode_tx, _decode_rx) = mpsc::sync_channel::<Vec<u8>>(0);
+        decode_tx
+    };
 
     // Spawn touch polling thread — sends touch events to AA session
     let (touch_tx, touch_rx) = mpsc::channel::<touch::TouchEvent>();
@@ -165,12 +193,19 @@ fn main() -> Result<()> {
             &local_ip,
             &mac,
             &nav_tx,
-            &video_tx,
+            &decode_tx,
             &touch_rx,
         ) {
-            log::error!("Connection cycle failed: {:?}", e);
-            log::info!("Restarting in 5 seconds...");
-            thread::sleep(Duration::from_secs(5));
+            // Connection reset / broken pipe are normal when phone disconnects
+            let msg = format!("{:?}", e);
+            if msg.contains("os error 104") || msg.contains("os error 32") || msg.contains("Broken pipe") {
+                log::info!("Phone disconnected (connection reset). Reconnecting...");
+                thread::sleep(Duration::from_secs(2));
+            } else {
+                log::error!("Connection cycle failed: {}", msg);
+                log::info!("Restarting in 5 seconds...");
+                thread::sleep(Duration::from_secs(5));
+            }
         }
     }
 }
@@ -212,8 +247,54 @@ fn init_wifi_ap(
         .context("setting WiFi AP config")?;
     wifi.start().context("starting WiFi AP")?;
 
+    // Tell the DHCP server NOT to advertise a gateway or DNS.
+    // This makes the phone keep using 4G/mobile data for internet
+    // while using this WiFi link only for Android Auto.
+    disable_dhcp_gateway_dns(wifi.wifi().ap_netif());
+
     log::info!("WiFi AP started successfully");
     Ok(wifi)
+}
+
+/// Remove gateway and DNS from the AP's DHCP server so the phone keeps
+/// using mobile data (4G/5G) for internet while connected to our AP.
+fn disable_dhcp_gateway_dns(netif: &esp_idf_svc::netif::EspNetif) {
+    unsafe {
+        let handle = netif.handle();
+
+        // Stop DHCP server to modify options
+        let ret = esp_idf_sys::esp_netif_dhcps_stop(handle);
+        log::info!("DHCP server stop: {}", ret);
+
+        // Disable Router option (DHCP Option 3) — tells the DHCP server
+        // to NOT include a gateway in offers.  Android sees no default route
+        // on this WiFi and keeps using mobile data for internet.
+        let router_off: u8 = 0; // 0 = don't offer router
+        let ret = esp_idf_sys::esp_netif_dhcps_option(
+            handle,
+            esp_idf_sys::esp_netif_dhcp_option_mode_t_ESP_NETIF_OP_SET,
+            esp_idf_sys::esp_netif_dhcp_option_id_t_ESP_NETIF_ROUTER_SOLICITATION_ADDRESS,
+            &router_off as *const u8 as *mut core::ffi::c_void,
+            core::mem::size_of::<u8>() as u32,
+        );
+        log::info!("DHCP disable router option: {}", ret);
+
+        // Disable DNS option (DHCP Option 6) — no DNS server advertised.
+        let dns_off: u8 = 0;
+        let ret = esp_idf_sys::esp_netif_dhcps_option(
+            handle,
+            esp_idf_sys::esp_netif_dhcp_option_mode_t_ESP_NETIF_OP_SET,
+            esp_idf_sys::esp_netif_dhcp_option_id_t_ESP_NETIF_DOMAIN_NAME_SERVER,
+            &dns_off as *const u8 as *mut core::ffi::c_void,
+            core::mem::size_of::<u8>() as u32,
+        );
+        log::info!("DHCP disable DNS option: {}", ret);
+
+        // Restart DHCP server with new settings
+        let ret = esp_idf_sys::esp_netif_dhcps_start(handle);
+        log::info!("DHCP server restart: {}", ret);
+    }
+    log::info!("DHCP server: gateway and DNS disabled (phone keeps 4G for internet)");
 }
 
 /// Read the AP interface MAC address as a formatted string.
@@ -251,7 +332,7 @@ fn run_connection_cycle(
     local_ip: &str,
     mac: &str,
     nav_tx: &mpsc::Sender<navigation::NavEvent>,
-    video_tx: &mpsc::SyncSender<session::VideoFrame>,
+    decode_tx: &mpsc::SyncSender<Vec<u8>>,
     touch_rx: &mpsc::Receiver<touch::TouchEvent>,
 ) -> Result<()> {
     log::info!(
@@ -280,8 +361,11 @@ fn run_connection_cycle(
                 log::info!("Phone connected to us from {}", peer_addr);
                 tcp_stream.set_nodelay(true)?;
                 tcp_stream.set_nonblocking(false)?;
+                // TCP keepalive: detect dead connections within ~30s
+                // (phone might silently disappear e.g. screen off / WiFi roam)
+                let _ = set_tcp_keepalive(&tcp_stream);
                 log::info!("Starting Android Auto protocol session...");
-                session::run_session(&mut tcp_stream, hu_config, nav_tx, video_tx, touch_rx)?;
+                session::run_session(&mut tcp_stream, hu_config, nav_tx, decode_tx, touch_rx)?;
                 log::info!("Session ended cleanly");
                 return Ok(());
             }
@@ -299,8 +383,9 @@ fn run_connection_cycle(
             ) {
                 log::info!("Connected to phone's head unit server at {}", addr);
                 tcp_stream.set_nodelay(true)?;
+                let _ = set_tcp_keepalive(&tcp_stream);
                 log::info!("Starting Android Auto protocol session...");
-                session::run_session(&mut tcp_stream, hu_config, nav_tx, video_tx, touch_rx)?;
+                session::run_session(&mut tcp_stream, hu_config, nav_tx, decode_tx, touch_rx)?;
                 log::info!("Session ended cleanly");
                 return Ok(());
             }
@@ -311,36 +396,71 @@ fn run_connection_cycle(
     }
 }
 
-/// Navigation UI loop — receives NavEvents and updates the display.
+/// Enable TCP keepalive to detect dead connections.
+/// ESP-IDF lwIP supports SOL_SOCKET + SO_KEEPALIVE and TCP keepalive options.
+fn set_tcp_keepalive(stream: &std::net::TcpStream) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    unsafe {
+        let enable: i32 = 1;
+        // Enable keepalive
+        esp_idf_sys::lwip_setsockopt(
+            fd, esp_idf_sys::SOL_SOCKET as i32, esp_idf_sys::SO_KEEPALIVE as i32,
+            &enable as *const i32 as *const std::ffi::c_void, 4,
+        );
+        // Start probes after 10 seconds of idle
+        let idle: i32 = 10;
+        esp_idf_sys::lwip_setsockopt(
+            fd, esp_idf_sys::IPPROTO_TCP as i32, esp_idf_sys::TCP_KEEPIDLE as i32,
+            &idle as *const i32 as *const std::ffi::c_void, 4,
+        );
+        // Probe every 5 seconds
+        let interval: i32 = 5;
+        esp_idf_sys::lwip_setsockopt(
+            fd, esp_idf_sys::IPPROTO_TCP as i32, esp_idf_sys::TCP_KEEPINTVL as i32,
+            &interval as *const i32 as *const std::ffi::c_void, 4,
+        );
+        // Give up after 3 failed probes (dead after ~25s)
+        let count: i32 = 3;
+        esp_idf_sys::lwip_setsockopt(
+            fd, esp_idf_sys::IPPROTO_TCP as i32, esp_idf_sys::TCP_KEEPCNT as i32,
+            &count as *const i32 as *const std::ffi::c_void, 4,
+        );
+    }
+    log::info!("TCP keepalive enabled (idle=10s, interval=5s, count=3)");
+    Ok(())
+}
+
+/// Navigation UI loop — receives NavEvents and logs them (video mode).
+/// In video mode, the LCD is owned by the decode+display thread.
+#[cfg(not(feature = "nav-only"))]
 fn nav_ui_loop(nav_rx: mpsc::Receiver<navigation::NavEvent>) {
-    log::info!("Navigation UI thread started");
+    log::info!("Navigation UI thread started (log-only, LCD owned by video)");
 
     loop {
         match nav_rx.recv() {
             Ok(event) => {
                 match &event {
                     navigation::NavEvent::StatusChanged(status) => {
-                        log::info!("🧭 Nav status: {:?}", status);
+                        log::info!("Nav status: {:?}", status);
                     }
                     navigation::NavEvent::TurnInstruction(turn) => {
                         log::info!(
-                            "🔄 Turn: {} — {:?} {:?} (image: {} bytes)",
+                            "Turn: {} — {:?} {:?} (image: {} bytes)",
                             turn.street_name,
                             turn.direction,
                             turn.maneuver,
                             turn.turn_image.len()
                         );
-                        // TODO: Render turn image + text on Slint UI
                     }
                     navigation::NavEvent::DistanceUpdate(dist) => {
                         log::info!(
-                            "📏 Distance: {}m, {} {:?}, ETA: {}s",
+                            "Distance: {}m, {} {:?}, ETA: {}s",
                             dist.meters,
                             dist.distance_to_step_millis,
                             dist.unit,
                             dist.time_to_step_seconds
                         );
-                        // TODO: Update distance display on Slint UI
                     }
                 }
             }
@@ -352,45 +472,492 @@ fn nav_ui_loop(nav_rx: mpsc::Receiver<navigation::NavEvent>) {
     }
 }
 
-/// Video display loop — receives decoded RGB565 frames and sends them to the LCD.
-fn video_display_loop(video_rx: mpsc::Receiver<session::VideoFrame>, lcd: display::Display) {
-    log::info!("Video display thread started");
+/// Navigation UI render loop — receives NavEvents and displays turn-by-turn
+/// info directly on the LCD (nav-only mode, no video decode).
+///
+/// Uses strip-based rendering: builds each 480×40 strip in memory, then
+/// flushes once via DMA. Avoids per-character DMA race conditions.
+/// Decodes PNG turn arrow images and blits them alongside text.
+#[cfg(feature = "nav-only")]
+fn nav_ui_render_loop(nav_rx: mpsc::Receiver<navigation::NavEvent>, lcd: display::Display) {
+    log::info!("Nav UI render thread started (nav-only, strip-based)");
 
-    let mut frame_count: u64 = 0;
+    let mut state = NavDisplayState::default();
+
+    // Show waiting screen
+    render_nav_screen(&lcd, &state);
 
     loop {
-        // Use timeout so this thread doesn't block forever when no frames arrive
-        match video_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(mut frame) => {
-                // Drain to latest frame — skip stale queued frames to reduce latency
-                while let Ok(newer) = video_rx.try_recv() {
-                    frame = newer;
-                }
+        let event = nav_rx.recv_timeout(std::time::Duration::from_secs(5));
 
+        match event {
+            Ok(navigation::NavEvent::StatusChanged(status)) => {
+                log::info!("Nav status: {:?}", status);
+                match status {
+                    navigation::NavStatus::Active => {
+                        state.line_maneuver = "Navigating...".into();
+                        state.line_street.clear();
+                        state.needs_redraw = true;
+                    }
+                    navigation::NavStatus::Inactive => {
+                        state = NavDisplayState::default();
+                        state.line_maneuver = "Navigation".into();
+                        state.line_street = "inactive".into();
+                        state.needs_redraw = true;
+                    }
+                    navigation::NavStatus::Rerouting => {
+                        state.line_maneuver = "Rerouting...".into();
+                        state.line_street.clear();
+                        state.line_distance.clear();
+                        state.line_eta.clear();
+                        state.needs_redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(navigation::NavEvent::TurnInstruction(turn)) => {
+                state.line_maneuver = format_maneuver(turn.maneuver, turn.direction);
+                state.line_street = turn.street_name.clone();
+                // Decode PNG turn image (256×256) → 64×64 RGB565
+                if !turn.turn_image.is_empty() {
+                    state.turn_icon = decode_png_to_rgb565(&turn.turn_image, 64, 64);
+                    if state.turn_icon.is_some() {
+                        log::info!("Turn icon decoded (64x64)");
+                    }
+                }
+                state.needs_redraw = true;
+                log::info!("Turn: {} {:?} {:?}", turn.street_name, turn.direction, turn.maneuver);
+            }
+            Ok(navigation::NavEvent::DistanceUpdate(dist)) => {
+                state.line_distance = format_distance(dist.meters, dist.unit);
+                state.line_eta = if dist.time_to_step_seconds > 0 {
+                    format!("ETA: {}", format_eta(dist.time_to_step_seconds))
+                } else {
+                    String::new()
+                };
+                state.needs_redraw = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                log::info!("Nav channel closed, UI thread exiting");
+                break;
+            }
+        }
+
+        if state.needs_redraw {
+            render_nav_screen(&lcd, &state);
+            state.needs_redraw = false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nav-only display state + rendering
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "nav-only")]
+struct NavDisplayState {
+    line_maneuver: String,
+    line_street: String,
+    line_distance: String,
+    line_eta: String,
+    /// 64×64 RGB565 decoded turn arrow (None if no image yet)
+    turn_icon: Option<Vec<u16>>,
+    needs_redraw: bool,
+}
+
+#[cfg(feature = "nav-only")]
+impl Default for NavDisplayState {
+    fn default() -> Self {
+        Self {
+            line_maneuver: "Waiting for".into(),
+            line_street: "navigation...".into(),
+            line_distance: String::new(),
+            line_eta: String::new(),
+            turn_icon: None,
+            needs_redraw: true,
+        }
+    }
+}
+
+/// Strip-based full-screen compositing for the nav display.
+///
+/// Layout (480×320):
+///   [64×64 icon at (16,8)]  maneuver text (y=16, scale 3)
+///                            street name  (y=48, scale 3)
+///   distance    (y=140, scale 5, centered)
+///   ETA         (y=220, scale 3, centered)
+///   distance_m  (y=280, scale 2, gray — raw meters for debug)
+#[cfg(feature = "nav-only")]
+fn render_nav_screen(lcd: &display::Display, state: &NavDisplayState) {
+    use display::{DISPLAY_WIDTH, DISPLAY_HEIGHT, STRIP_LINES,
+                  render_text_to_strip, render_text_centered_to_strip, render_image_to_strip};
+
+    const W: u16 = DISPLAY_WIDTH;
+    const STRIP: u16 = STRIP_LINES as u16;
+
+    // Colors
+    const WHITE: u16 = 0xFFFF;
+    const CYAN: u16 = 0x07FF;
+    const GREEN: u16 = 0x07E0;
+    const GRAY: u16 = 0xC618;
+
+    // Text X for lines next to the icon
+    let text_x: u16 = if state.turn_icon.is_some() { 96 } else { 16 };
+
+    let mut buf_idx: usize = 0;
+    for strip_y in (0..DISPLAY_HEIGHT).step_by(STRIP as usize) {
+        let h = STRIP.min(DISPLAY_HEIGHT - strip_y);
+        let buf = lcd.dma_stage_mut(buf_idx);
+
+        // Clear strip to black
+        for p in &mut buf[..W as usize * h as usize] {
+            *p = 0x0000;
+        }
+
+        // Turn icon (64×64 at position 16, 8)
+        if let Some(ref icon) = state.turn_icon {
+            render_image_to_strip(buf, W, strip_y, h, icon, 64, 64, 16, 8);
+        }
+
+        // Maneuver (e.g. "TURN RIGHT") — scale 3, white
+        render_text_to_strip(buf, W, strip_y, h, &state.line_maneuver, text_x, 16, WHITE, 3);
+
+        // Street name — scale 3, cyan
+        render_text_to_strip(buf, W, strip_y, h, &state.line_street, text_x, 48, CYAN, 3);
+
+        // Distance — scale 5, green, centered
+        render_text_centered_to_strip(buf, W, strip_y, h, &state.line_distance, 140, GREEN, 5);
+
+        // ETA — scale 3, gray, centered
+        render_text_centered_to_strip(buf, W, strip_y, h, &state.line_eta, 220, GRAY, 3);
+
+        lcd.flush_strip(strip_y, h, buf_idx);
+        buf_idx ^= 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nav-only helper functions
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "nav-only")]
+fn format_distance(meters: u32, unit: navigation::DistanceUnit) -> String {
+    match unit {
+        navigation::DistanceUnit::Meters => format!("{}m", meters),
+        navigation::DistanceUnit::Kilometers => format!("{:.1}km", meters as f32 / 1000.0),
+        navigation::DistanceUnit::KilometersPartial => format!("{:.1}km", meters as f32 / 1000.0),
+        navigation::DistanceUnit::Miles => format!("{:.1}mi", meters as f32 / 1609.0),
+        navigation::DistanceUnit::MilesPartial => format!("{:.1}mi", meters as f32 / 1609.0),
+        navigation::DistanceUnit::Feet => format!("{}ft", (meters as f32 * 3.281) as u32),
+        navigation::DistanceUnit::Yards => format!("{}yd", (meters as f32 * 1.094) as u32),
+        _ => format!("{}m", meters),
+    }
+}
+
+#[cfg(feature = "nav-only")]
+fn format_eta(seconds: u32) -> String {
+    if seconds < 60 {
+        "<1 min".into()
+    } else if seconds < 3600 {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{}h {}min", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+#[cfg(feature = "nav-only")]
+fn format_maneuver(maneuver: navigation::ManeuverType, direction: navigation::ManeuverDirection) -> String {
+    let dir = match direction {
+        navigation::ManeuverDirection::Left => "LEFT",
+        navigation::ManeuverDirection::Right => "RIGHT",
+        _ => "",
+    };
+    let man = match maneuver {
+        navigation::ManeuverType::Depart => "DEPART",
+        navigation::ManeuverType::NameChange => "CONTINUE",
+        navigation::ManeuverType::SlightTurn => "SLIGHT TURN",
+        navigation::ManeuverType::Turn => "TURN",
+        navigation::ManeuverType::SharpTurn => "SHARP TURN",
+        navigation::ManeuverType::UTurn => "U-TURN",
+        navigation::ManeuverType::OnRamp => "ON RAMP",
+        navigation::ManeuverType::OffRamp => "EXIT",
+        navigation::ManeuverType::Fork => "FORK",
+        navigation::ManeuverType::Merge => "MERGE",
+        navigation::ManeuverType::RoundaboutEnter => "ROUNDABOUT",
+        navigation::ManeuverType::RoundaboutExit => "EXIT ROUNDABOUT",
+        navigation::ManeuverType::RoundaboutEnterAndExit => "ROUNDABOUT",
+        navigation::ManeuverType::Straight => "STRAIGHT",
+        navigation::ManeuverType::FerryBoat => "FERRY",
+        navigation::ManeuverType::FerryTrain => "FERRY",
+        navigation::ManeuverType::Destination => "ARRIVE",
+        _ => "",
+    };
+    if dir.is_empty() { man.to_string() } else { format!("{} {}", man, dir) }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal PNG decoder (RGB/RGBA 8-bit → downscaled RGB565)
+//
+// Handles the PNG subset that Android Auto sends for turn arrows:
+// - 8-bit RGB or RGBA, non-interlaced
+// - Applies PNG row filters (None, Sub, Up, Average, Paeth)
+// - Downscales to target_w × target_h via nearest-neighbor
+// - Uses miniz_oxide for zlib inflate (pure Rust, no C deps)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "nav-only")]
+fn decode_png_to_rgb565(png_data: &[u8], target_w: u32, target_h: u32) -> Option<Vec<u16>> {
+    // Validate PNG signature
+    if png_data.len() < 33 || &png_data[0..8] != b"\x89PNG\r\n\x1a\n" {
+        log::warn!("PNG: invalid signature");
+        return None;
+    }
+
+    // Parse IHDR (must be first chunk after signature)
+    let ihdr_len = u32::from_be_bytes(png_data[8..12].try_into().ok()?) as usize;
+    if &png_data[12..16] != b"IHDR" || ihdr_len != 13 {
+        log::warn!("PNG: missing IHDR");
+        return None;
+    }
+    let width = u32::from_be_bytes(png_data[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png_data[20..24].try_into().ok()?);
+    let bit_depth = png_data[24];
+    let color_type = png_data[25];
+    let _compression = png_data[26];
+    let _filter = png_data[27];
+    let interlace = png_data[28];
+
+    if bit_depth != 8 || interlace != 0 {
+        log::warn!("PNG: unsupported depth={} interlace={}", bit_depth, interlace);
+        return None;
+    }
+
+    let channels: usize = match color_type {
+        2 => 3,  // RGB
+        6 => 4,  // RGBA
+        _ => {
+            log::warn!("PNG: unsupported color_type={}", color_type);
+            return None;
+        }
+    };
+
+    // Collect all IDAT chunk data
+    let mut idat_data = Vec::new();
+    let mut pos = 8; // after signature
+    while pos + 12 <= png_data.len() {
+        let chunk_len = u32::from_be_bytes(png_data[pos..pos + 4].try_into().ok()?) as usize;
+        let chunk_type = &png_data[pos + 4..pos + 8];
+        if pos + 8 + chunk_len + 4 > png_data.len() { break; }
+
+        if chunk_type == b"IDAT" {
+            idat_data.extend_from_slice(&png_data[pos + 8..pos + 8 + chunk_len]);
+        } else if chunk_type == b"IEND" {
+            break;
+        }
+        pos += 8 + chunk_len + 4; // header(8) + data + crc(4)
+    }
+
+    if idat_data.is_empty() {
+        log::warn!("PNG: no IDAT data");
+        return None;
+    }
+
+    // Inflate (zlib format)
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat_data).ok().or_else(|| {
+        log::warn!("PNG: zlib inflate failed");
+        None
+    })?;
+
+    let stride = width as usize * channels + 1; // filter byte + pixel data per row
+    if raw.len() < stride * height as usize {
+        log::warn!("PNG: inflated data too short ({} < {})", raw.len(), stride * height as usize);
+        return None;
+    }
+
+    // Unfilter in-place (we need a mutable copy)
+    let mut pixels = raw;
+    png_unfilter(&mut pixels, width as usize, height as usize, channels);
+
+    // Downscale + convert to RGB565
+    let mut rgb565 = vec![0u16; (target_w * target_h) as usize];
+    for dy in 0..target_h {
+        let sy = (dy * height / target_h) as usize;
+        let row_start = sy * stride + 1; // +1 to skip filter byte
+        for dx in 0..target_w {
+            let sx = (dx * width / target_w) as usize;
+            let off = row_start + sx * channels;
+            if off + 2 < pixels.len() {
+                let r = pixels[off] as u16;
+                let g = pixels[off + 1] as u16;
+                let b = pixels[off + 2] as u16;
+                rgb565[(dy * target_w + dx) as usize] = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+            }
+        }
+    }
+
+    Some(rgb565)
+}
+
+/// Apply PNG row filters in-place.
+/// Each row is: [filter_byte, pixel_data...] with `stride = width * channels + 1`.
+#[cfg(feature = "nav-only")]
+fn png_unfilter(data: &mut [u8], width: usize, height: usize, channels: usize) {
+    let stride = width * channels + 1;
+    let bpp = channels; // bytes per pixel (1 byte per channel at 8-bit)
+
+    for y in 0..height {
+        let row_start = y * stride;
+        let filter = data[row_start];
+        let data_start = row_start + 1;
+        let data_end = data_start + width * channels;
+
+        match filter {
+            0 => {} // None
+            1 => {
+                // Sub: a[x] += a[x - bpp]
+                for x in bpp..(data_end - data_start) {
+                    data[data_start + x] = data[data_start + x].wrapping_add(data[data_start + x - bpp]);
+                }
+            }
+            2 => {
+                // Up: a[x] += b[x]
+                if y > 0 {
+                    let prev_start = (y - 1) * stride + 1;
+                    for x in 0..(data_end - data_start) {
+                        data[data_start + x] = data[data_start + x].wrapping_add(data[prev_start + x]);
+                    }
+                }
+            }
+            3 => {
+                // Average: a[x] += floor((a[x-bpp] + b[x]) / 2)
+                let prev_start = if y > 0 { (y - 1) * stride + 1 } else { 0 };
+                for x in 0..(data_end - data_start) {
+                    let left = if x >= bpp { data[data_start + x - bpp] as u16 } else { 0 };
+                    let up = if y > 0 { data[prev_start + x] as u16 } else { 0 };
+                    data[data_start + x] = data[data_start + x].wrapping_add(((left + up) / 2) as u8);
+                }
+            }
+            4 => {
+                // Paeth: a[x] += PaethPredictor(left, up, up_left)
+                let prev_start = if y > 0 { (y - 1) * stride + 1 } else { 0 };
+                for x in 0..(data_end - data_start) {
+                    let a = if x >= bpp { data[data_start + x - bpp] as i32 } else { 0 };
+                    let b = if y > 0 { data[prev_start + x] as i32 } else { 0 };
+                    let c = if x >= bpp && y > 0 { data[prev_start + x - bpp] as i32 } else { 0 };
+                    let p = a + b - c;
+                    let pa = (p - a).abs();
+                    let pb = (p - b).abs();
+                    let pc = (p - c).abs();
+                    let pred = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c };
+                    data[data_start + x] = data[data_start + x].wrapping_add(pred as u8);
+                }
+            }
+            _ => {} // Unknown filter — leave as-is
+        }
+    }
+}
+
+/// Decode + display loop — owns both the H.264 decoder and the LCD.
+///
+/// Only compiled in video mode (not nav-only).
+#[cfg(not(feature = "nav-only"))]
+fn decode_display_loop(decode_rx: mpsc::Receiver<Vec<u8>>, lcd: display::Display) {
+    log::info!("Decode+display thread started (strip-by-strip direct-to-DMA)");
+
+    let mut dec: Option<decoder::H264Decoder> = None;
+    let mut frame_count: u64 = 0;
+    let mut skip_count: u64 = 0;
+    let strip_h: u32 = display::STRIP_LINES as u32;
+
+    loop {
+        // Block for next NAL chunk
+        let mut data = match decode_rx.recv() {
+            Ok(d) => d,
+            Err(_) => {
+                log::info!("Decode channel closed, decode+display thread exiting");
+                return;
+            }
+        };
+
+        // Drain all queued chunks: decode each one to maintain H.264 state,
+        // but skip the expensive YUV→RGB565 conversion (discard mode).
+        // Only the latest chunk will get full conversion + display.
+        loop {
+            match decode_rx.try_recv() {
+                Ok(next) => {
+                    if let Some(d) = &mut dec {
+                        let _ = d.decode_into(&data, &mut []); // decode-only
+                        skip_count += 1;
+                    }
+                    data = next;
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Lazy init decoder on first data
+        if dec.is_none() {
+            match decoder::H264Decoder::new(decoder::DecoderConfig::default()) {
+                Ok(d) => {
+                    log::info!("H.264 decoder initialized on decode+display thread");
+                    dec = Some(d);
+                }
+                Err(e) => {
+                    log::error!("Failed to init H.264 decoder: {:?}", e);
+                    continue;
+                }
+            }
+        }
+        let d = dec.as_mut().unwrap();
+
+        // Decode the latest NAL → get raw I420 pointer
+        match d.decode_raw(&data) {
+            Ok(Some((i420_ptr, i420_len))) => {
                 frame_count += 1;
 
-                // Log every frame for now (test pattern is infrequent)
-                log::info!(
-                    "🖥️ Display frame #{} ({} pixels)",
-                    frame_count,
-                    frame.pixels().len()
-                );
+                if frame_count % 60 == 1 {
+                    let free_psram = unsafe {
+                        esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_SPIRAM)
+                    };
+                    let free_dram = unsafe {
+                        esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_INTERNAL)
+                    };
+                    log::info!(
+                        "Frame #{} (skipped {}, PSRAM {}KB, DRAM {}KB free)",
+                        frame_count, skip_count, free_psram / 1024, free_dram / 1024,
+                    );
+                }
 
-                // Send RGB565 framebuffer to display
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        frame.pixels().as_ptr() as *const u8,
-                        frame.pixels().len() * 2,
-                    )
-                };
-                lcd.draw_rgb565(bytes);
+                // SAFETY: I420 data is component-owned, valid until next decode call.
+                // We consume it fully here before the next loop iteration.
+                let i420 = unsafe { core::slice::from_raw_parts(i420_ptr, i420_len) };
+
+                let (dst_w, dst_h) = d.output_dimensions();
+
+                // Strip-by-strip: convert I420→RGB565 directly into DMA staging
+                // SRAM buffers and push to LCD.  Alternating buffers overlap
+                // DMA transfer with CPU conversion (double-buffered pipeline).
+                let mut buf_idx: usize = 0;
+                for y in (0..dst_h).step_by(strip_h as usize) {
+                    let h = strip_h.min(dst_h - y);
+                    let dma_buf = lcd.dma_stage_mut(buf_idx);
+
+                    decoder::i420_to_rgb565_strip(
+                        i420,
+                        d.source_width(), d.source_height(),
+                        dst_w, dst_h,
+                        y, h,
+                        dma_buf,
+                    );
+
+                    lcd.flush_strip(y as u16, h as u16, buf_idx);
+                    buf_idx ^= 1;
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                log::debug!("Video display: no frames for 10s (waiting...)");
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                log::info!("Video frame channel closed, display thread exiting");
-                break;
+            Ok(None) => {} // SPS/PPS/SEI — no image data (normal at stream start)
+            Err(e) => {
+                log::warn!("H.264 decode error: {:?}", e);
             }
         }
     }
@@ -401,7 +968,7 @@ fn touch_poll_loop(mut touch: touch::Touch<'static>, tx: mpsc::Sender<touch::Tou
     log::info!("Touch polling thread started");
     loop {
         if let Some(event) = touch.poll() {
-            log::info!("👆 Touch: ({}, {}) pressed={}", event.x, event.y, event.pressed);
+            log::debug!("👆 Touch: ({}, {}) pressed={}", event.x, event.y, event.pressed);
             let _ = tx.send(event);
         }
         std::thread::sleep(Duration::from_millis(33)); // ~30Hz

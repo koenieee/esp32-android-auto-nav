@@ -9,7 +9,6 @@
 
 use std::io::{Read, Write};
 use std::sync::mpsc;
-use std::thread;
 
 use anyhow::{Context, Result, bail};
 use protobuf::{Enum, Message};
@@ -18,64 +17,10 @@ use crate::channels;
 use crate::common::CommonMessage;
 use crate::config::HeadUnitConfig;
 use crate::control::{self, ControlMessage};
-use crate::decoder::{DecoderConfig, H264Decoder, DISPLAY_WIDTH, DISPLAY_HEIGHT};
 use crate::frame::{self, Frame, FrameReader, TlsState};
 use crate::navigation::{self, NavEvent};
 use crate::proto::Wifi;
 use crate::touch::TouchEvent;
-
-/// A decoded video frame ready for display (RGB565).
-/// Pixel data is allocated in PSRAM (not DRAM) to avoid OOM —
-/// each frame is 480×320×2 = 300KB, far too large for ~300KB DRAM heap.
-pub struct VideoFrame {
-    /// PSRAM-allocated RGB565 pixel buffer.
-    ptr: *mut u16,
-    /// Number of pixels (DISPLAY_WIDTH × DISPLAY_HEIGHT).
-    len: usize,
-    /// Monotonic frame number.
-    pub frame_number: u64,
-}
-
-// SAFETY: VideoFrame is only sent between threads via channel, never shared.
-unsafe impl Send for VideoFrame {}
-
-impl VideoFrame {
-    /// Allocate a new frame buffer in PSRAM.
-    pub fn new(frame_number: u64) -> anyhow::Result<Self> {
-        let len = (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize;
-        let ptr = unsafe {
-            esp_idf_sys::heap_caps_malloc(
-                len * 2,
-                esp_idf_sys::MALLOC_CAP_SPIRAM,
-            ) as *mut u16
-        };
-        if ptr.is_null() {
-            anyhow::bail!("Failed to allocate VideoFrame in PSRAM ({} KB)", len * 2 / 1024);
-        }
-        Ok(Self { ptr, len, frame_number })
-    }
-
-    /// Read the pixel data.
-    pub fn pixels(&self) -> &[u16] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    /// Copy decoded RGB565 data into this frame.
-    pub fn copy_from(&mut self, src: &[u16]) {
-        debug_assert_eq!(src.len(), self.len);
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, self.len);
-        }
-    }
-}
-
-impl Drop for VideoFrame {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe { esp_idf_sys::heap_caps_free(self.ptr as *mut std::ffi::c_void); }
-        }
-    }
-}
 
 /// The channel IDs we assign during service discovery.
 /// These must match the order we build channel descriptors.
@@ -113,34 +58,23 @@ impl Default for ChannelMap {
 /// Run the Android Auto protocol session over an established TCP stream.
 ///
 /// `nav_tx` sends navigation events to the UI thread.
-/// `video_tx` sends decoded RGB565 frames to the display thread.
+/// `decode_tx` sends raw H.264 NAL data to the long-lived decode+display thread.
 /// `touch_rx` receives touch events from the touch polling thread.
 pub fn run_session<S: Read + Write>(
     stream: &mut S,
     config: &HeadUnitConfig,
     nav_tx: &mpsc::Sender<NavEvent>,
-    video_tx: &mpsc::SyncSender<VideoFrame>,
+    decode_tx: &mpsc::SyncSender<Vec<u8>>,
     touch_rx: &mpsc::Receiver<TouchEvent>,
 ) -> Result<()> {
+    #[cfg(feature = "nav-only")]
+    let _ = &decode_tx; // suppress unused warning in nav-only mode
     let ch = ChannelMap::default();
     let mut tls = TlsState::new();
     let mut reader = FrameReader::new();
 
     // Build channel descriptors for service discovery
     let channel_descs = build_channel_descriptors(&ch);
-
-    // Dual-core H.264 decode pipeline:
-    // Session thread feeds raw H.264 chunks via `decode_tx`.
-    // Decoder thread (pinned to core 1) decodes and sends RGB565 via `video_tx`.
-    let (decode_tx, decode_rx) = mpsc::sync_channel::<Vec<u8>>(2);
-    let video_tx_dec = video_tx.clone();
-    let _decoder_thread = thread::Builder::new()
-        .name("h264-decode".into())
-        .stack_size(16384)
-        .spawn(move || {
-            decoder_loop(decode_rx, video_tx_dec);
-        })
-        .context("spawning decoder thread")?;
 
     // Step 1: Send version request
     log::info!("Sending version request");
@@ -163,9 +97,9 @@ pub fn run_session<S: Read + Write>(
         let is_control_bit = frame.header.frame.get_control();
         let is_encrypted = frame.header.frame.get_encryption();
 
-        // Yield every 50 iterations so IDLE0 can run (prevents task WDT)
+        // Yield every 10 iterations so IDLE0 can run (prevents task WDT)
         loop_count += 1;
-        if loop_count % 50 == 0 {
+        if loop_count % 10 == 0 {
             std::thread::yield_now();
         }
 
@@ -175,8 +109,8 @@ pub fn run_session<S: Read + Write>(
             send_touch_event(stream, &mut tls, ch.input, te, &mut touch_pressed, &mut touch_event_count)?;
         }
 
-        // Log every incoming frame for debugging
-        log::info!(
+        // Log incoming frames at debug level (very high volume)
+        log::debug!(
             "⬅️  ch={} ctrl={} enc={} len={} data={:02x?}",
             channel_id, is_control_bit, is_encrypted,
             frame.data.len(),
@@ -299,15 +233,21 @@ pub fn run_session<S: Read + Write>(
             continue;
         }
 
-        // Video channel — forward raw H.264 data to the decode thread
+        // Video channel
         if channel_id == ch.video {
             if let Ok(av) = channels::parse_av_frame(&frame) {
                 match av {
                     channels::AvMessage::SetupRequest { .. } => {
+                        // Always accept setup — phone requires it for session.
                         log::info!("Video setup request");
                         let resp = channels::video_setup_response_frame(channel_id);
                         frame::write_frame(stream, &resp, &mut tls)?;
-                        // VideoFocusIndication is sent only after VideoFocusRequest
+                        // Proactively tell the phone we're ready for video.
+                        // The phone won't send StartIndication until the HU
+                        // sends an unsolicited VideoFocusIndication.
+                        let kick = channels::video_focus_frame_unrequested(channel_id, true);
+                        frame::write_frame(stream, &kick, &mut tls)?;
+                        log::info!("Sent unsolicited VideoFocusIndication (FOCUSED)");
                     }
                     channels::AvMessage::StartIndication { session, .. } => {
                         log::info!("Video start (session={})", session);
@@ -321,21 +261,29 @@ pub fn run_session<S: Read + Write>(
                     channels::AvMessage::MediaData { data, .. } => {
                         video_ack_counter += 1;
 
-                        // Forward to decode thread (non-blocking, drop if full)
-                        let _ = decode_tx.try_send(data);
+                        // Forward to decode thread (video mode) or discard (nav-only)
+                        #[cfg(not(feature = "nav-only"))]
+                        { let _ = decode_tx.try_send(data); }
+                        #[cfg(feature = "nav-only")]
+                        drop(data);
 
-                        // Ack every frame so phone keeps sending
+                        // Ack so phone doesn't stall — non-fatal on error
                         if let Some(session) = video_session {
                             let ack = channels::media_ack_frame(
                                 channel_id,
                                 session,
                                 video_ack_counter,
                             );
-                            frame::write_frame(stream, &ack, &mut tls)?;
+                            if let Err(e) = frame::write_frame(stream, &ack, &mut tls) {
+                                log::warn!("Video ack write failed: {:?}", e);
+                            }
                         }
                     }
                     channels::AvMessage::VideoFocusRequest { focused } => {
                         log::info!("Video focus request: {}", focused);
+                        // Always respond FOCUSED — phone won't send nav data
+                        // unless video is active.  In nav-only we just drop the
+                        // H.264 frames (acks are non-fatal).
                         let focus = channels::video_focus_frame(channel_id, true);
                         frame::write_frame(stream, &focus, &mut tls)?;
                     }
@@ -454,6 +402,8 @@ fn build_channel_descriptors(ch: &ChannelMap) -> Vec<Wifi::ChannelDescriptor> {
         // ch.control = 0 (no descriptor needed, implicit)
         channels::build_input_channel_descriptor(ch.input),
         channels::build_sensor_channel_descriptor(ch.sensor),
+        // Always advertise video — phone requires it for the session to stay alive.
+        // In nav-only mode we reject setup with FAIL and respond UNFOCUSED.
         channels::build_video_channel_descriptor(ch.video),
         channels::build_media_audio_channel_descriptor(ch.media_audio),
         channels::build_speech_audio_channel_descriptor(ch.speech_audio),
@@ -481,15 +431,15 @@ fn send_touch_event<S: Read + Write>(
     touch_pressed: &mut bool,
     count: &mut u64,
 ) -> Result<()> {
-    // FT6336U reports in portrait (native panel) coords: x ∈ [0,319], y ∈ [0,479].
-    // Display is landscape via MADCTL MV|MY (swap_xy + mirror_y):
-    //   landscape_x = 479 - touch_y  (raw_y=0 → right edge, raw_y=479 → left edge)
-    //   landscape_y = touch_x        (raw_x=0 → top, raw_x=319 → bottom)
-    // Then scale landscape coords to AA video source (800×480).
-    let disp_x = 479u32.saturating_sub(te.y as u32);       // 0..479
-    let disp_y = te.x as u32;                               // 0..319
-    let aa_x = disp_x * 800 / DISPLAY_WIDTH;
-    let aa_y = disp_y * 480 / DISPLAY_HEIGHT;
+    // FT6336U on WT32-SC01 Plus with MADCTL MV|MY (landscape):
+    //   raw_x: 0..319 maps to display Y (top→bottom)
+    //   raw_y: 0..479 maps to display X (right→left, inverted)
+    // Verified empirically:
+    //   bottom-right raw(273,11) → AA(780,409) ✓
+    //   bottom-left  raw(291,446) → AA(55,436) ✓
+    //   top-left     raw(16,453) → AA(43,24)  ✓
+    let aa_x = (479u32.saturating_sub(te.y as u32)) * 800 / 480;
+    let aa_y = (te.x as u32) * 480 / 320;
 
     let action = if te.pressed {
         if *touch_pressed {
@@ -533,85 +483,4 @@ fn send_touch_event<S: Read + Write>(
     let frame = crate::frame::Frame::new_encrypted(channel_id, data);
     frame::write_frame(stream, &frame, tls)?;
     Ok(())
-}
-
-/// H.264 decode loop — runs on a dedicated thread (core 1 on ESP32-S3).
-///
-/// Receives raw H.264 NAL chunks from the session thread, decodes them,
-/// and sends RGB565 frames to the display thread.  This offloads the
-/// heavy SW decode from the session/protocol thread (core 0).
-///
-/// IMPORTANT: We must feed EVERY NAL unit to the decoder — H.264 is a
-/// stateful codec where P-frames reference the previous decoded frame.
-/// Skipping NALs corrupts the decoder state and causes visual artifacts.
-/// Frame dropping happens AFTER decode, at the output stage.
-fn decoder_loop(
-    decode_rx: mpsc::Receiver<Vec<u8>>,
-    video_tx: mpsc::SyncSender<VideoFrame>,
-) {
-    let mut decoder: Option<H264Decoder> = None;
-    let mut chunk_count: u32 = 0;
-    let mut drop_count: u32 = 0;
-
-    loop {
-        let data = match decode_rx.recv() {
-            Ok(d) => d,
-            Err(_) => {
-                log::info!("🎬 Decode thread: channel closed, exiting");
-                return;
-            }
-        };
-
-        // Lazy init: create decoder on first data received
-        if decoder.is_none() {
-            match H264Decoder::new(DecoderConfig::default()) {
-                Ok(dec) => {
-                    log::info!("🎬 H.264 decoder initialized on decode thread");
-                    decoder = Some(dec);
-                }
-                Err(e) => {
-                    log::error!("Failed to init H.264 decoder: {:?}", e);
-                    continue;
-                }
-            }
-        }
-
-        let dec = decoder.as_mut().unwrap();
-        chunk_count += 1;
-
-        if chunk_count % 30 == 1 {
-            log::info!(
-                "📹 Video data: frame #{}, chunk {} bytes, total NAL {}",
-                chunk_count, data.len(), dec.nal_len()
-            );
-        }
-
-        let frame_num = dec.frames_decoded();
-        match dec.decode(&data) {
-            Ok(Some(rgb565)) => {
-                match VideoFrame::new(frame_num + 1) {
-                    Ok(mut vf) => {
-                        vf.copy_from(rgb565);
-                        // Non-blocking: drop frame if display is still busy
-                        // rather than stalling the decoder pipeline
-                        match video_tx.try_send(vf) {
-                            Ok(_) => {}
-                            Err(mpsc::TrySendError::Full(_)) => {
-                                drop_count += 1;
-                                if drop_count % 30 == 1 {
-                                    log::info!("⏩ Dropped {} decoded frames (display busy)", drop_count);
-                                }
-                            }
-                            Err(mpsc::TrySendError::Disconnected(_)) => return,
-                        }
-                    }
-                    Err(e) => log::warn!("Frame alloc failed: {:?}", e),
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                log::warn!("H.264 decode error: {:?}", e);
-            }
-        }
-    }
 }

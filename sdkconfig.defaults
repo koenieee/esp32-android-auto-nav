@@ -1,36 +1,61 @@
 # ESP-IDF sdkconfig defaults for Android Auto Nav Head Unit
 # Target: ESP32-S3, WT32-SC01 Plus
 
+# CPU at max frequency (240MHz) — critical for SW H.264 decode + I420→RGB565
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+
+# Compiler optimization for performance (-O2 for ESP-IDF C code)
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
 # Main task stack — needs to be large for TLS + protobuf
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 
-# PSRAM (8MB on WT32-SC01 Plus — quad SPI, NOT octal)
+# PSRAM (2MB on WT32-SC01 Plus)
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
-# Use MALLOC mode: regular malloc() falls back to PSRAM when internal SRAM is full.
-# This is critical because Rust's Vec/String use malloc, not heap_caps_malloc.
 CONFIG_SPIRAM_USE_MALLOC=y
-# Allocations <= 4KB stay in fast internal SRAM; larger ones go to PSRAM automatically
+# Allocations <= 4KB go to internal DRAM, larger ones to PSRAM.
+# The new strip-by-strip pipeline eliminates the 300KB PSRAM VideoFrame —
+# only the esp_h264 decoder's internal I420 buffers (~576KB) live in PSRAM.
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
-# Reserve some internal memory for DMA/stack (default is fine but be explicit)
+# Reserve internal memory for DMA buffers (76.8KB) + ESP-IDF critical allocations
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+# Allow thread stacks in PSRAM (decode+display thread)
+CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
+# Skip PSRAM memtest on boot (saves ~500ms startup)
+CONFIG_SPIRAM_MEMTEST=n
 
-# Flash (16MB on WT32-SC01 Plus)
+# Data Cache — maximize for PSRAM performance (H.264 decode reads PSRAM constantly)
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+# Instruction cache — 32KB reduces flash cache misses in hot decode/render loops
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+
+# Flash (16MB on WT32-SC01 Plus) — 80MHz QIO for faster code fetch
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# LCD I80 bus — use PLL clock source for stable 40MHz pixel clock
+CONFIG_LCD_PERIPH_CLK_SRC_PLL160M=y
 
 # Bluetooth — BLE only (ESP32-S3 does NOT support Bluetooth Classic)
-# Android Auto wireless pairing via BT SPP is not available on this SoC.
 CONFIG_BT_ENABLED=y
 CONFIG_BT_BLE_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 
-# WiFi — required for Android Auto data transport
+# WiFi — minimize internal SRAM usage (leave room for DMA buffers)
 CONFIG_ESP_WIFI_ENABLED=y
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_TX_BUFFER_TYPE=1
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_RX_BA_WIN=4
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
 # H.264 software decoder (esp_h264 component)
 # Dual-task decoder for better FPS on ESP32-S3
@@ -41,20 +66,37 @@ CONFIG_ESP_H264_DUAL_TASK=1
 CONFIG_MBEDTLS_TLS_CLIENT=y
 CONFIG_MBEDTLS_TLS_SERVER=y
 CONFIG_MBEDTLS_SSL_ALPN=y
-CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
-CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+# Disable cert bundle — we only use our own AA cert, and server verify is NONE.
+# The full bundle wastes ~60KB of heap when parsed.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n
 CONFIG_MBEDTLS_HARDWARE_AES=y
 CONFIG_MBEDTLS_HARDWARE_SHA=y
 CONFIG_MBEDTLS_KEY_EXCHANGE_RSA=y
+# Use default allocator (not internal-only) — RSA MPI needs >32KB of temp buffers
+# and 64KB dcache + 32KB icache + 77KB DMA staging exhaust internal DRAM.
+# PSRAM is fine for one-time handshake; AES-GCM encrypt/decrypt uses HW accel.
+CONFIG_MBEDTLS_DEFAULT_MEM_ALLOC=y
 
-# TCP/IP
+# TCP/IP — larger window for video streaming throughput
+# 32KB window + 32KB send buffer reduces TCP stalls when phone sends
+# bursty H.264 data.  LWIP buffers go to PSRAM (SPIRAM_TRY_ALLOCATE).
 CONFIG_LWIP_MAX_SOCKETS=10
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=8192
-CONFIG_LWIP_TCP_WND_DEFAULT=8192
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
 
-# Logging
+# Logging — disable dynamic level checks (~10× faster log calls)
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_DYNAMIC_LEVEL_CONTROL=n
+CONFIG_LOG_TAG_LEVEL_IMPL_NONE=y
+
+# FreeRTOS — 1ms ticks for responsive scheduling
+CONFIG_FREERTOS_HZ=1000
+
+# Task watchdog — 10s for heavy decode workload
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+# Disable interrupt WDT on Core 1 — long DMA waits during video decode are normal
+CONFIG_ESP_INT_WDT_CHECK_CPU1=n
 
 # mDNS — for Android Auto service discovery (_androidauto._tcp)
 CONFIG_MDNS_MAX_SERVICES=4

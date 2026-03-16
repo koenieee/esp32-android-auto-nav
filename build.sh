@@ -8,6 +8,8 @@ BINARY_NAME="esp32-android-auto-nav"
 
 # Parse arguments
 BUILD_ONLY=false
+NAV_ONLY=false
+CARGO_FEATURES=""
 
 for arg in "$@"; do
   case $arg in
@@ -15,15 +17,27 @@ for arg in "$@"; do
       BUILD_ONLY=true
       shift
       ;;
+    -n|--nav-only)
+      NAV_ONLY=true
+      shift
+      ;;
     -h|--help)
       echo "Usage: ./build.sh [OPTIONS]"
       echo "Options:"
       echo "  -b, --build-only, --no-flash  Build only, skip flashing prompt"
+      echo "  -n, --nav-only                Nav-only mode: text turn-by-turn, no video"
       echo "  -h, --help                    Show this help message"
       exit 0
       ;;
   esac
 done
+
+if [ "$NAV_ONLY" = true ]; then
+    CARGO_FEATURES="--features nav-only"
+    echo "📍 Mode: NAV-ONLY (turn-by-turn text, no H.264 video)"
+else
+    echo "🎬 Mode: FULL VIDEO (H.264 decode + display)"
+fi
 
 echo "🔨 Building $BINARY_NAME (release)..."
 echo ""
@@ -36,7 +50,7 @@ sudo podman run --rm \
   -v $(pwd):/project \
   -w /project \
   docker.io/espressif/idf-rust:all_latest \
-  bash -c "export RUSTUP_HOME=/home/esp/.rustup && export CARGO_HOME=/home/esp/.cargo && source /home/esp/export-esp.sh && cargo build --release"
+  bash -c "export RUSTUP_HOME=/home/esp/.rustup && export CARGO_HOME=/home/esp/.cargo && source /home/esp/export-esp.sh && cargo build --release $CARGO_FEATURES"
 
 echo ""
 echo "✅ Build complete!"
