@@ -189,24 +189,82 @@ pub fn build_media_info_channel_descriptor(channel_id: ChannelId) -> Wifi::Chann
 // Sensor channel stub
 // ---------------------------------------------------------------------------
 
-/// Build a sensor channel descriptor (night mode only — minimal).
+/// Build a sensor channel descriptor (night mode + driving status).
 pub fn build_sensor_channel_descriptor(channel_id: ChannelId) -> Wifi::ChannelDescriptor {
     let mut chan = Wifi::ChannelDescriptor::new();
     chan.set_channel_id(channel_id as u32);
 
     let mut sensor = Wifi::SensorChannel::new();
-    // Advertise night mode sensor (required minimum)
+
     let mut night = Wifi::Sensor::new();
     night.set_type(Wifi::sensor_type::Enum::NIGHT_DATA);
     sensor.sensors.push(night);
+
+    let mut driving = Wifi::Sensor::new();
+    driving.set_type(Wifi::sensor_type::Enum::DRIVING_STATUS);
+    sensor.sensors.push(driving);
 
     chan.sensor_channel = ::protobuf::MessageField::some(sensor);
     chan
 }
 
+/// Build a sensor start response frame (OK status).
+pub fn sensor_start_response_frame(channel_id: ChannelId) -> Frame {
+    let mut resp = Wifi::SensorStartResponseMessage::new();
+    resp.set_status(Wifi::status::Enum::OK);
+
+    let mut data = Vec::new();
+    let t = (Wifi::sensor_channel_message::Enum::SENSOR_START_RESPONSE as u16).to_be_bytes();
+    data.extend_from_slice(&t);
+    data.extend_from_slice(&resp.write_to_bytes().unwrap());
+    Frame::new_encrypted(channel_id, data)
+}
+
+/// Build a sensor event frame reporting driving status UNRESTRICTED.
+/// Send this after responding to a DRIVING_STATUS sensor start request.
+pub fn sensor_driving_status_frame(channel_id: ChannelId) -> Frame {
+    let mut evt = Wifi::SensorEventIndication::new();
+    let mut ds = Wifi::DrivingStatus::new();
+    ds.set_status(0); // DrivingStatusEnum::UNRESTRICTED = 0
+    evt.driving_status.push(ds);
+
+    let mut data = Vec::new();
+    let t = (Wifi::sensor_channel_message::Enum::SENSOR_EVENT_INDICATION as u16).to_be_bytes();
+    data.extend_from_slice(&t);
+    data.extend_from_slice(&evt.write_to_bytes().unwrap());
+    Frame::new_encrypted(channel_id, data)
+}
+
+/// Build a sensor event frame reporting night mode off.
+/// Send this after responding to a NIGHT_DATA sensor start request.
+pub fn sensor_night_mode_frame(channel_id: ChannelId) -> Frame {
+    let mut evt = Wifi::SensorEventIndication::new();
+    let mut nm = Wifi::NightMode::new();
+    nm.set_is_night(false);
+    evt.night_mode.push(nm);
+
+    let mut data = Vec::new();
+    let t = (Wifi::sensor_channel_message::Enum::SENSOR_EVENT_INDICATION as u16).to_be_bytes();
+    data.extend_from_slice(&t);
+    data.extend_from_slice(&evt.write_to_bytes().unwrap());
+    Frame::new_encrypted(channel_id, data)
+}
+
 // ---------------------------------------------------------------------------
 // Input channel stub
 // ---------------------------------------------------------------------------
+
+/// Build an input binding response frame (OK — accepts all keycodes/touch).
+pub fn input_binding_response_frame(channel_id: ChannelId) -> Frame {
+    let mut resp = Wifi::BindingResponse::new();
+    resp.set_status(Wifi::status::Enum::OK);
+
+    let mut data = Vec::new();
+    let t = (Wifi::input_channel_message::Enum::BINDING_RESPONSE as u16).to_be_bytes();
+    data.extend_from_slice(&t);
+    data.extend_from_slice(&resp.write_to_bytes().unwrap());
+    Frame::new_encrypted(channel_id, data)
+}
 
 /// Build an input channel descriptor (touch screen).
 pub fn build_input_channel_descriptor(channel_id: ChannelId) -> Wifi::ChannelDescriptor {

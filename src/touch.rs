@@ -46,7 +46,7 @@ impl<'d> Touch<'d> {
         })
     }
 
-    /// Poll for touch. Returns Some(event) if state changed or finger is down.
+    /// Poll for touch. Returns Some(event) on press, release, or drag (while pressed).
     pub fn poll(&mut self) -> Option<TouchEvent> {
         let mut buf = [0u8; 5]; // num_touches + 4 bytes for touch1
         if self.i2c.write_read(FT6336U_ADDR, &[REG_NUM_TOUCHES], &mut buf, 100).is_err() {
@@ -83,6 +83,7 @@ impl<'d> Touch<'d> {
         self.last_y = y;
         self.last_pressed = true;
 
+        // Always emit while pressed (press + drag + drag + ... until release)
         Some(TouchEvent {
             x,
             y,

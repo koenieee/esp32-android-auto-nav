@@ -198,7 +198,7 @@ impl Display {
         let mut io_config: sys::esp_lcd_panel_io_i80_config_t = std::mem::zeroed();
         io_config.cs_gpio_num = -1;
         io_config.pclk_hz = 40_000_000; // 40MHz
-        io_config.trans_queue_depth = 10;
+        io_config.trans_queue_depth = 1; // Blocking: wait for DMA to finish before reusing stage buffer
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
         io_config.on_color_trans_done = None;

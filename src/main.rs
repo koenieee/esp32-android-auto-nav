@@ -123,7 +123,9 @@ fn main() -> Result<()> {
     let (nav_tx, nav_rx) = mpsc::channel::<navigation::NavEvent>();
 
     // Channel for decoded video frames → display thread
-    let (video_tx, video_rx) = mpsc::channel::<session::VideoFrame>();
+    // Bounded to 1: decoder blocks until display takes the frame.
+    // Frames are 300KB each (PSRAM-backed), so we can't queue many.
+    let (video_tx, video_rx) = mpsc::sync_channel::<session::VideoFrame>(1);
 
     // Spawn navigation UI thread
     let _ui_thread = thread::Builder::new()
@@ -143,8 +145,8 @@ fn main() -> Result<()> {
         })
         .context("spawning video display thread")?;
 
-    // Spawn touch polling thread — sends touch coords to AA session
-    let (touch_tx, _touch_rx) = mpsc::channel::<touch::TouchEvent>();
+    // Spawn touch polling thread — sends touch events to AA session
+    let (touch_tx, touch_rx) = mpsc::channel::<touch::TouchEvent>();
     let _touch_thread = thread::Builder::new()
         .name("touch-poll".into())
         .stack_size(4096)
@@ -164,6 +166,7 @@ fn main() -> Result<()> {
             &mac,
             &nav_tx,
             &video_tx,
+            &touch_rx,
         ) {
             log::error!("Connection cycle failed: {:?}", e);
             log::info!("Restarting in 5 seconds...");
@@ -248,7 +251,8 @@ fn run_connection_cycle(
     local_ip: &str,
     mac: &str,
     nav_tx: &mpsc::Sender<navigation::NavEvent>,
-    video_tx: &mpsc::Sender<session::VideoFrame>,
+    video_tx: &mpsc::SyncSender<session::VideoFrame>,
+    touch_rx: &mpsc::Receiver<touch::TouchEvent>,
 ) -> Result<()> {
     log::info!(
         "Waiting for Android Auto connection (listen on :{} + scanning clients)...",
@@ -277,7 +281,7 @@ fn run_connection_cycle(
                 tcp_stream.set_nodelay(true)?;
                 tcp_stream.set_nonblocking(false)?;
                 log::info!("Starting Android Auto protocol session...");
-                session::run_session(&mut tcp_stream, hu_config, nav_tx, video_tx)?;
+                session::run_session(&mut tcp_stream, hu_config, nav_tx, video_tx, touch_rx)?;
                 log::info!("Session ended cleanly");
                 return Ok(());
             }
@@ -296,7 +300,7 @@ fn run_connection_cycle(
                 log::info!("Connected to phone's head unit server at {}", addr);
                 tcp_stream.set_nodelay(true)?;
                 log::info!("Starting Android Auto protocol session...");
-                session::run_session(&mut tcp_stream, hu_config, nav_tx, video_tx)?;
+                session::run_session(&mut tcp_stream, hu_config, nav_tx, video_tx, touch_rx)?;
                 log::info!("Session ended cleanly");
                 return Ok(());
             }
@@ -357,21 +361,26 @@ fn video_display_loop(video_rx: mpsc::Receiver<session::VideoFrame>, lcd: displa
     loop {
         // Use timeout so this thread doesn't block forever when no frames arrive
         match video_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(frame) => {
+            Ok(mut frame) => {
+                // Drain to latest frame — skip stale queued frames to reduce latency
+                while let Ok(newer) = video_rx.try_recv() {
+                    frame = newer;
+                }
+
                 frame_count += 1;
 
                 // Log every frame for now (test pattern is infrequent)
                 log::info!(
                     "🖥️ Display frame #{} ({} pixels)",
                     frame_count,
-                    frame.pixels.len()
+                    frame.pixels().len()
                 );
 
                 // Send RGB565 framebuffer to display
                 let bytes = unsafe {
                     std::slice::from_raw_parts(
-                        frame.pixels.as_ptr() as *const u8,
-                        frame.pixels.len() * 2,
+                        frame.pixels().as_ptr() as *const u8,
+                        frame.pixels().len() * 2,
                     )
                 };
                 lcd.draw_rgb565(bytes);
@@ -392,9 +401,7 @@ fn touch_poll_loop(mut touch: touch::Touch<'static>, tx: mpsc::Sender<touch::Tou
     log::info!("Touch polling thread started");
     loop {
         if let Some(event) = touch.poll() {
-            if event.pressed {
-                log::debug!("Touch: ({}, {})", event.x, event.y);
-            }
+            log::info!("👆 Touch: ({}, {}) pressed={}", event.x, event.y, event.pressed);
             let _ = tx.send(event);
         }
         std::thread::sleep(Duration::from_millis(33)); // ~30Hz
