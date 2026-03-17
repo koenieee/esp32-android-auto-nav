@@ -55,8 +55,10 @@ fn main() -> Result<()> {
     log::info!("=== ESP32 Android Auto Navigation Head Unit ===");
     #[cfg(feature = "nav-only")]
     log::info!("Mode: NAV-ONLY (turn-by-turn text, no video decode)");
-    #[cfg(not(feature = "nav-only"))]
-    log::info!("Mode: FULL VIDEO (H.264 decode + display)");
+    #[cfg(all(not(feature = "nav-only"), feature = "crop-video"))]
+    log::info!("Mode: CROP VIDEO (center 480×320 from 800×480, no scaling)");
+    #[cfg(all(not(feature = "nav-only"), not(feature = "crop-video")))]
+    log::info!("Mode: FULL VIDEO (H.264 decode + downscale + display)");
 
     // Check PSRAM availability
     let free_psram = unsafe {
@@ -133,7 +135,7 @@ fn main() -> Result<()> {
     #[cfg(not(feature = "nav-only"))]
     let decode_tx = {
         // Channel for raw H.264 NAL data → decode+display thread.
-        let (decode_tx, decode_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (decode_tx, decode_rx) = mpsc::sync_channel::<Vec<u8>>(4);
 
         // Spawn navigation UI thread (log-only in video mode — LCD is owned by video)
         let _ui_thread = thread::Builder::new()
@@ -862,11 +864,78 @@ fn png_unfilter(data: &mut [u8], width: usize, height: usize, channels: usize) {
 ///
 /// Only compiled in video mode (not nav-only).
 #[cfg(not(feature = "nav-only"))]
+/// Work item sent to the converter helper thread.
+/// Contains raw pointers to shared I420 input and DMA output buffers.
+struct ConvertWork {
+    i420_ptr: *const u8,
+    i420_len: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    dst_y_start: u32,
+    strip_h: u32,
+    out_ptr: *mut u16,
+    out_len: usize,
+}
+
+// SAFETY: Pointers are valid for the duration of the work item.
+// The main thread waits for `done_rx` before touching the buffers again.
+unsafe impl Send for ConvertWork {}
+
+/// Converter worker thread — sits on core opposite to the decode thread.
+/// Receives half-strip conversion jobs and signals completion.
+fn converter_worker(
+    rx: mpsc::Receiver<ConvertWork>,
+    done_tx: mpsc::SyncSender<()>,
+) {
+    loop {
+        let work = match rx.recv() {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        unsafe {
+            let i420 = core::slice::from_raw_parts(work.i420_ptr, work.i420_len);
+            let out = core::slice::from_raw_parts_mut(work.out_ptr, work.out_len);
+            #[cfg(feature = "crop-video")]
+            decoder::i420_to_rgb565_strip_crop(
+                i420,
+                work.src_w, work.src_h,
+                work.dst_w, work.dst_h,
+                work.dst_y_start, work.strip_h,
+                out,
+            );
+            #[cfg(not(feature = "crop-video"))]
+            decoder::i420_to_rgb565_strip(
+                i420,
+                work.src_w, work.src_h,
+                work.dst_w, work.dst_h,
+                work.dst_y_start, work.strip_h,
+                out,
+            );
+        }
+        let _ = done_tx.send(());
+    }
+}
+
 fn decode_display_loop(decode_rx: mpsc::Receiver<Vec<u8>>, lcd: display::Display) {
-    log::info!("Decode+display thread started (strip-by-strip direct-to-DMA)");
+    log::info!("Decode+display thread started (display every frame)");
+
+    // Non-crop mode: spawn converter helper for dual-core strip splitting
+    #[cfg(not(feature = "crop-video"))]
+    let (work_tx, work_rx) = mpsc::sync_channel::<ConvertWork>(1);
+    #[cfg(not(feature = "crop-video"))]
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    #[cfg(not(feature = "crop-video"))]
+    let _converter = thread::Builder::new()
+        .name("converter".into())
+        .stack_size(4096)
+        .spawn(move || converter_worker(work_rx, done_tx))
+        .expect("converter thread");
 
     let mut dec: Option<decoder::H264Decoder> = None;
     let mut frame_count: u64 = 0;
+    let mut display_count: u64 = 0;
     let mut skip_count: u64 = 0;
     let strip_h: u32 = display::STRIP_LINES as u32;
 
@@ -880,16 +949,16 @@ fn decode_display_loop(decode_rx: mpsc::Receiver<Vec<u8>>, lcd: display::Display
             }
         };
 
-        // Drain all queued chunks: decode each one to maintain H.264 state,
-        // but skip the expensive YUV→RGB565 conversion (discard mode).
-        // Only the latest chunk will get full conversion + display.
+        // Drain all queued chunks: discard older frames and keep only
+        // the latest.  We do NOT decode discarded frames — each
+        // esp_h264_dec_process call takes ~300ms for 800×480, so
+        // decoding throwaway frames was the #1 bottleneck (0.9 fps!).
+        // P-frames may glitch briefly until the next keyframe, but
+        // that's far better than wasting 1+ second per iteration.
         loop {
             match decode_rx.try_recv() {
                 Ok(next) => {
-                    if let Some(d) = &mut dec {
-                        let _ = d.decode_into(&data, &mut []); // decode-only
-                        skip_count += 1;
-                    }
+                    skip_count += 1;
                     data = next;
                 }
                 Err(_) => break,
@@ -912,11 +981,14 @@ fn decode_display_loop(decode_rx: mpsc::Receiver<Vec<u8>>, lcd: display::Display
         let d = dec.as_mut().unwrap();
 
         // Decode the latest NAL → get raw I420 pointer
+        let t0 = unsafe { esp_idf_sys::esp_timer_get_time() };
         match d.decode_raw(&data) {
             Ok(Some((i420_ptr, i420_len))) => {
+                let t1 = unsafe { esp_idf_sys::esp_timer_get_time() };
                 frame_count += 1;
 
-                if frame_count % 60 == 1 {
+                display_count += 1;
+                if display_count % 30 == 1 {
                     let free_psram = unsafe {
                         esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_SPIRAM)
                     };
@@ -924,36 +996,85 @@ fn decode_display_loop(decode_rx: mpsc::Receiver<Vec<u8>>, lcd: display::Display
                         esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_INTERNAL)
                     };
                     log::info!(
-                        "Frame #{} (skipped {}, PSRAM {}KB, DRAM {}KB free)",
-                        frame_count, skip_count, free_psram / 1024, free_dram / 1024,
+                        "Display #{} (decoded {}, skipped {}, PSRAM {}KB, DRAM {}KB free)",
+                        display_count, frame_count, skip_count, free_psram / 1024, free_dram / 1024,
                     );
                 }
 
                 // SAFETY: I420 data is component-owned, valid until next decode call.
-                // We consume it fully here before the next loop iteration.
                 let i420 = unsafe { core::slice::from_raw_parts(i420_ptr, i420_len) };
 
+                let src_w = d.source_width();
+                let src_h = d.source_height();
                 let (dst_w, dst_h) = d.output_dimensions();
 
-                // Strip-by-strip: convert I420→RGB565 directly into DMA staging
-                // SRAM buffers and push to LCD.  Alternating buffers overlap
-                // DMA transfer with CPU conversion (double-buffered pipeline).
+                // Strip-by-strip rendering.
+                // Crop mode: single-threaded 1:1 copy (trivially fast, ~2ms/strip).
+                // Scale mode: dual-core split (worker + main process half each).
+                // Double-buffered DMA pipeline overlaps transfer with computation.
                 let mut buf_idx: usize = 0;
                 for y in (0..dst_h).step_by(strip_h as usize) {
                     let h = strip_h.min(dst_h - y);
                     let dma_buf = lcd.dma_stage_mut(buf_idx);
 
-                    decoder::i420_to_rgb565_strip(
-                        i420,
-                        d.source_width(), d.source_height(),
-                        dst_w, dst_h,
-                        y, h,
-                        dma_buf,
-                    );
+                    #[cfg(feature = "crop-video")]
+                    {
+                        // Crop: simple 1:1 copy, no dual-core needed
+                        decoder::i420_to_rgb565_strip_crop(
+                            i420,
+                            src_w, src_h,
+                            dst_w, dst_h,
+                            y, h,
+                            &mut dma_buf[..(h * dst_w) as usize],
+                        );
+                    }
+
+                    #[cfg(not(feature = "crop-video"))]
+                    {
+                        // Scale: split strip in half for dual-core
+                        let half_h = h / 2;
+                        let lower_h = h - half_h;
+
+                        // Send top half to converter worker
+                        let _ = work_tx.send(ConvertWork {
+                            i420_ptr: i420.as_ptr(),
+                            i420_len: i420.len(),
+                            src_w, src_h,
+                            dst_w, dst_h,
+                            dst_y_start: y,
+                            strip_h: half_h,
+                            out_ptr: dma_buf.as_mut_ptr(),
+                            out_len: (half_h * dst_w) as usize,
+                        });
+
+                        // Convert bottom half on this thread
+                        let lower_offset = (half_h * dst_w) as usize;
+                        decoder::i420_to_rgb565_strip(
+                            i420,
+                            src_w, src_h,
+                            dst_w, dst_h,
+                            y + half_h, lower_h,
+                            &mut dma_buf[lower_offset..lower_offset + (lower_h * dst_w) as usize],
+                        );
+
+                        // Wait for worker to finish top half
+                        let _ = done_rx.recv();
+                    }
 
                     lcd.flush_strip(y as u16, h as u16, buf_idx);
                     buf_idx ^= 1;
                 }
+
+                let t2 = unsafe { esp_idf_sys::esp_timer_get_time() };
+                if display_count % 30 == 1 {
+                    let decode_ms = (t1 - t0) / 1000;
+                    let render_ms = (t2 - t1) / 1000;
+                    log::info!("⏱ decode={}ms render={}ms total={}ms", decode_ms, render_ms, decode_ms + render_ms);
+                }
+
+                // Yield to IDLE0 after each frame so the task watchdog
+                // doesn't trigger (decode + convert can take 300ms+).
+                unsafe { esp_idf_sys::vTaskDelay(1); }
             }
             Ok(None) => {} // SPS/PPS/SEI — no image data (normal at stream start)
             Err(e) => {
@@ -963,7 +1084,7 @@ fn decode_display_loop(decode_rx: mpsc::Receiver<Vec<u8>>, lcd: display::Display
     }
 }
 
-/// Touch polling loop — reads FT6336U at ~30Hz and sends events.
+/// Touch polling loop — reads FT6336U at ~60Hz and sends events.
 fn touch_poll_loop(mut touch: touch::Touch<'static>, tx: mpsc::Sender<touch::TouchEvent>) {
     log::info!("Touch polling thread started");
     loop {
@@ -971,6 +1092,6 @@ fn touch_poll_loop(mut touch: touch::Touch<'static>, tx: mpsc::Sender<touch::Tou
             log::debug!("👆 Touch: ({}, {}) pressed={}", event.x, event.y, event.pressed);
             let _ = tx.send(event);
         }
-        std::thread::sleep(Duration::from_millis(33)); // ~30Hz
+        std::thread::sleep(Duration::from_millis(16)); // ~60Hz
     }
 }

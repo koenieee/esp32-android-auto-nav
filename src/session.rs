@@ -8,7 +8,9 @@
 //! 4. Channel message dispatching (navigation, video stub, audio stub, etc.)
 
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use protobuf::{Enum, Message};
@@ -60,8 +62,8 @@ impl Default for ChannelMap {
 /// `nav_tx` sends navigation events to the UI thread.
 /// `decode_tx` sends raw H.264 NAL data to the long-lived decode+display thread.
 /// `touch_rx` receives touch events from the touch polling thread.
-pub fn run_session<S: Read + Write>(
-    stream: &mut S,
+pub fn run_session(
+    stream: &mut TcpStream,
     config: &HeadUnitConfig,
     nav_tx: &mpsc::Sender<NavEvent>,
     decode_tx: &mpsc::SyncSender<Vec<u8>>,
@@ -90,24 +92,61 @@ pub fn run_session<S: Read + Write>(
     let mut touch_pressed: bool = false;
     let mut touch_event_count: u64 = 0;
     let mut loop_count: u32 = 0;
+    let mut last_focus_kick_us: u64 = 0;
+
+    // Set read timeout for peek polling — allows us to drain touch
+    // events every ~50ms even when the phone isn't sending data.
+    stream.set_read_timeout(Some(Duration::from_millis(50)))?;
 
     loop {
-        let frame = reader.read_frame(stream, &mut tls)?;
-        let channel_id = frame.header.channel_id;
-        let is_control_bit = frame.header.frame.get_control();
-        let is_encrypted = frame.header.frame.get_encryption();
-
         // Yield every 10 iterations so IDLE0 can run (prevents task WDT)
         loop_count += 1;
         if loop_count % 10 == 0 {
             std::thread::yield_now();
         }
 
-        // Drain any pending touch events every iteration (video arrives ~30fps,
-        // so touch latency is at most ~33ms — good enough for interaction).
+        // Drain any pending touch events BEFORE blocking on read.
+        // This ensures touch events are sent promptly even when
+        // the phone isn't sending data.
+        let mut sent_touch = false;
         while let Ok(te) = touch_rx.try_recv() {
             send_touch_event(stream, &mut tls, ch.input, te, &mut touch_pressed, &mut touch_event_count)?;
+            sent_touch = true;
         }
+
+        // If touch events were sent while phone may be idle, send
+        // VideoFocusIndication to prompt it to render and send fresh frames.
+        if sent_touch && video_session.is_some() {
+            let now_us = unsafe { esp_idf_sys::esp_timer_get_time() } as u64;
+            if now_us.wrapping_sub(last_focus_kick_us) > 500_000 {
+                let kick = channels::video_focus_frame_unrequested(ch.video, true);
+                if let Err(e) = frame::write_frame(stream, &kick, &mut tls) {
+                    log::warn!("Video focus kick failed: {:?}", e);
+                }
+                last_focus_kick_us = now_us;
+            }
+        }
+
+        // Peek to check if data is available (blocks up to 50ms).
+        // peek() doesn't consume data, so partial-read corruption is impossible.
+        let mut peek_buf = [0u8; 1];
+        match stream.peek(&mut peek_buf) {
+            Ok(_) => {} // Data available — proceed to read frame
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                       || e.kind() == std::io::ErrorKind::TimedOut => {
+                continue; // No data — loop back to drain touch events
+            }
+            Err(e) => return Err(e).context("peeking socket for data"),
+        }
+
+        // Data is on the socket — read the full frame with generous timeout
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let frame = reader.read_frame(stream, &mut tls)?;
+        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+
+        let channel_id = frame.header.channel_id;
+        let is_control_bit = frame.header.frame.get_control();
+        let is_encrypted = frame.header.frame.get_encryption();
 
         // Log incoming frames at debug level (very high volume)
         log::debug!(
@@ -434,12 +473,23 @@ fn send_touch_event<S: Read + Write>(
     // FT6336U on WT32-SC01 Plus with MADCTL MV|MY (landscape):
     //   raw_x: 0..319 maps to display Y (top→bottom)
     //   raw_y: 0..479 maps to display X (right→left, inverted)
-    // Verified empirically:
-    //   bottom-right raw(273,11) → AA(780,409) ✓
-    //   bottom-left  raw(291,446) → AA(55,436) ✓
-    //   top-left     raw(16,453) → AA(43,24)  ✓
-    let aa_x = (479u32.saturating_sub(te.y as u32)) * 800 / 480;
-    let aa_y = (te.x as u32) * 480 / 320;
+    //
+    // In crop mode, the display shows the center 480×320 of the 800×480 frame,
+    // so we add the crop offset (160, 80) to map from display to AA coordinates.
+    // In downscale mode, the display shows the full 800×480 scaled to 480×320.
+    #[cfg(feature = "crop-video")]
+    let (aa_x, aa_y) = {
+        let disp_x = 479u32.saturating_sub(te.y as u32);
+        let disp_y = te.x as u32;
+        // Crop offset: (800-480)/2 = 160, (480-320)/2 = 80
+        (disp_x + 160, disp_y + 80)
+    };
+    #[cfg(not(feature = "crop-video"))]
+    let (aa_x, aa_y) = {
+        let aa_x = (479u32.saturating_sub(te.y as u32)) * 800 / 480;
+        let aa_y = (te.x as u32) * 480 / 320;
+        (aa_x, aa_y)
+    };
 
     let action = if te.pressed {
         if *touch_pressed {

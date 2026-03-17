@@ -12,6 +12,9 @@ default = []
 # Build in nav-only mode: no H.264 video decode, only turn-by-turn text.
 # Saves ~300KB+ PSRAM and significant CPU. No esp_h264 component needed.
 nav-only = ["dep:miniz_oxide"]
+# Crop video: take center 480×320 from 800×480 instead of downscaling.
+# Eliminates bilinear scaling — 1:1 pixel copy is ~40% faster.
+crop-video = []
 
 [profile.release]
 opt-level = 3

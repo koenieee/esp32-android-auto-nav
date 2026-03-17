@@ -9,6 +9,7 @@ BINARY_NAME="esp32-android-auto-nav"
 # Parse arguments
 BUILD_ONLY=false
 NAV_ONLY=false
+CROP_VIDEO=false
 CARGO_FEATURES=""
 
 for arg in "$@"; do
@@ -21,22 +22,36 @@ for arg in "$@"; do
       NAV_ONLY=true
       shift
       ;;
+    -c|--crop)
+      CROP_VIDEO=true
+      shift
+      ;;
     -h|--help)
       echo "Usage: ./build.sh [OPTIONS]"
       echo "Options:"
       echo "  -b, --build-only, --no-flash  Build only, skip flashing prompt"
       echo "  -n, --nav-only                Nav-only mode: text turn-by-turn, no video"
+      echo "  -c, --crop                    Crop mode: center-crop 480×320 from 800×480 (faster)"
       echo "  -h, --help                    Show this help message"
       exit 0
       ;;
   esac
 done
 
+# Build feature list
+FEATURE_LIST=""
 if [ "$NAV_ONLY" = true ]; then
-    CARGO_FEATURES="--features nav-only"
+    FEATURE_LIST="nav-only"
     echo "📍 Mode: NAV-ONLY (turn-by-turn text, no H.264 video)"
+elif [ "$CROP_VIDEO" = true ]; then
+    FEATURE_LIST="crop-video"
+    echo "🎬 Mode: CROP VIDEO (center 480×320 from 800×480, no scaling)"
 else
-    echo "🎬 Mode: FULL VIDEO (H.264 decode + display)"
+    echo "🎬 Mode: FULL VIDEO (H.264 decode + downscale + display)"
+fi
+
+if [ -n "$FEATURE_LIST" ]; then
+    CARGO_FEATURES="--features $FEATURE_LIST"
 fi
 
 echo "🔨 Building $BINARY_NAME (release)..."
