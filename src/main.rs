@@ -881,10 +881,12 @@ struct ConvertWork {
 
 // SAFETY: Pointers are valid for the duration of the work item.
 // The main thread waits for `done_rx` before touching the buffers again.
+#[cfg(not(feature = "nav-only"))]
 unsafe impl Send for ConvertWork {}
 
 /// Converter worker thread — sits on core opposite to the decode thread.
 /// Receives half-strip conversion jobs and signals completion.
+#[cfg(not(feature = "nav-only"))]
 fn converter_worker(
     rx: mpsc::Receiver<ConvertWork>,
     done_tx: mpsc::SyncSender<()>,
@@ -918,6 +920,7 @@ fn converter_worker(
     }
 }
 
+#[cfg(not(feature = "nav-only"))]
 fn decode_display_loop(decode_rx: mpsc::Receiver<Vec<u8>>, lcd: display::Display) {
     log::info!("Decode+display thread started (display every frame)");
 
