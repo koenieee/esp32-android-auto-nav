@@ -1,0 +1,29 @@
+[package]
+name = "esp32-display"
+description = "ESP32-S3 thin display client for Pi headunit (WT32-SC01 Plus)"
+version = "0.1.0"
+edition = "2021"
+resolver = "2"
+rust-version = "1.82"
+license = "LGPL-3.0-or-later"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[dependencies]
+# ESP-IDF bindings
+esp-idf-svc = { version = "0.52", features = ["alloc"] }
+esp-idf-hal = "0.46"
+esp-idf-sys = { version = "0.37", features = ["binstart"] }
+
+# Logging
+log = "0.4"
+anyhow = "1.0"
+
+# Shared SPI protocol
+spi-protocol = { path = "../spi-protocol" }
+
+[build-dependencies]
+embuild = "0.33"

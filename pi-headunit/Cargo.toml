@@ -1,0 +1,34 @@
+[package]
+name = "pi-headunit"
+description = "Android Auto head unit for Raspberry Pi Zero 2 W with WT32-SC01 Plus display"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+
+[dependencies]
+# Android Auto protocol library (has TLS via rustls, tokio async, BT Classic)
+android-auto = { version = "0.3.4", features = ["wireless"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+
+# H.264 decode — software decoder (works on all platforms)
+# For Pi hardware decode, swap to ffmpeg bindings with h264_v4l2m2m
+openh264 = "0.6"
+
+# SPI master interface to ESP32 display
+spidev = "0.6"
+
+# GPIO for READY pin (ESP32 → Pi)
+rppal = { version = "0.19", features = ["hal"] }
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+# Error handling
+anyhow = "1.0"
+
+# Shared SPI protocol
+spi-protocol = { path = "../spi-protocol" }

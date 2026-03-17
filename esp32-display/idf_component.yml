@@ -1,0 +1,6 @@
+## IDF Component Manager Manifest File
+## ESP32 Thin Display Client — no extra components needed
+## (no mdns, no esp_h264 since the Pi handles protocol + video)
+dependencies:
+  idf:
+    version: ">=5.5.0"

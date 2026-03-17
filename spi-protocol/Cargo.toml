@@ -1,0 +1,8 @@
+[package]
+name = "spi-protocol"
+description = "Shared SPI wire protocol between Pi headunit and ESP32 display"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+
+[dependencies]

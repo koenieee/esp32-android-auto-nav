@@ -1,0 +1,8 @@
+# Pi headunit targets standard Linux (aarch64 on Pi, or x86_64 for dev)
+# This overrides the root .cargo/config.toml which targets xtensa-esp32s3
+#
+# For cross-compiling to Pi Zero 2 W, change to:
+# target = "aarch64-unknown-linux-gnu"
+
+[build]
+target = "x86_64-unknown-linux-gnu"

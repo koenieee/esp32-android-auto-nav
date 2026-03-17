@@ -1,0 +1,5 @@
+# spi-protocol is no_std and must build for any target.
+# This overrides the root .cargo/config.toml which forces xtensa.
+
+[build]
+target = "x86_64-unknown-linux-gnu"
