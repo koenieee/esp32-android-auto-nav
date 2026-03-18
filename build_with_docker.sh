@@ -5,7 +5,7 @@ IMAGE_NAME="pi-headunit-builder"
 
 # Build the builder image
 echo "🐳 Building Docker image..."
-docker build -t $IMAGE_NAME .
+DOCKER_BUILDKIT=0 docker build -t $IMAGE_NAME .
 
 # Run the build
 # We mount the current directory to /build so artifacts are saved to host

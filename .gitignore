@@ -1,9 +1,22 @@
-# Add this to .gitignore
+# Build artifacts
 target/
-Cargo.lock
-.embuild/
-sdkconfig
-sdkconfig.old
 build/
 buildroot/
-build.log
+output/
+.embuild/
+Cargo.lock
+
+# Configs
+sdkconfig
+sdkconfig.old
+*.log
+.dockerignore
+
+# Editor/System
+.DS_Store
+*.swp
+.vscode/
+.idea/
+
+# Session
+.copilot/

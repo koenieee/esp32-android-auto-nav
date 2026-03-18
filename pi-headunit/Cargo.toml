@@ -15,7 +15,8 @@ async-trait = "0.1"
 
 # H.264 decode — Hardware Accelerated
 # We use ffmpeg-next (safe bindings for ffmpeg) to access V4L2 M2M
-ffmpeg-next = "7.0"
+ffmpeg-sys-next = "6.1"
+# ffmpeg-next = "7.0"
 # openh264 = "0.6" # Disabled in favor of hardware decode
 
 # SPI master interface to ESP32 display
