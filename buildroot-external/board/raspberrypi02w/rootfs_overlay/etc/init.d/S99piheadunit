@@ -1,0 +1,26 @@
+#!/bin/sh
+#
+# Start pi-headunit
+#
+
+case "$1" in
+  start)
+    printf "Starting pi-headunit: "
+    start-stop-daemon -S -q -b -m -p /var/run/pi-headunit.pid --exec /usr/bin/pi-headunit
+    [ $? = 0 ] && echo "OK" || echo "FAIL"
+    ;;
+  stop)
+    printf "Stopping pi-headunit: "
+    start-stop-daemon -K -q -p /var/run/pi-headunit.pid
+    [ $? = 0 ] && echo "OK" || echo "FAIL"
+    ;;
+  restart)
+    $0 stop
+    $0 start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+esac
+
+exit 0

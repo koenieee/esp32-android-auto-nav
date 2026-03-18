@@ -13,9 +13,10 @@ android-auto = { version = "0.3.4", features = ["wireless"] }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 
-# H.264 decode — software decoder (works on all platforms)
-# For Pi hardware decode, swap to ffmpeg bindings with h264_v4l2m2m
-openh264 = "0.6"
+# H.264 decode — Hardware Accelerated
+# We use ffmpeg-next (safe bindings for ffmpeg) to access V4L2 M2M
+ffmpeg-next = "7.0"
+# openh264 = "0.6" # Disabled in favor of hardware decode
 
 # SPI master interface to ESP32 display
 spidev = "0.6"

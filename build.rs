@@ -9,7 +9,6 @@ fn main() {
         .out_dir(out_dir)
         .pure()
         .includes(["protobuf"])
-        .input("protobuf/Bluetooth.proto")
         .input("protobuf/Wifi.proto")
         .cargo_out_dir("protobuf")
         .run_from_script();

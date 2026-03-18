@@ -1,0 +1,1 @@
+source "$BR2_EXTERNAL_PI_HEADUNIT_PATH/package/pi-headunit/Config.in"

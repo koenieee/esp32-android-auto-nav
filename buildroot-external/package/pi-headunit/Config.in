@@ -1,0 +1,13 @@
+config BR2_PACKAGE_PI_HEADUNIT
+    bool "pi-headunit"
+    depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+    select BR2_PACKAGE_HOST_RUSTC
+    select BR2_PACKAGE_OPENSSL
+    select BR2_PACKAGE_DBUS
+    select BR2_PACKAGE_BLUEZ5_UTILS
+    select BR2_PACKAGE_BLUEZ5_UTILS_CLIENT
+    select BR2_PACKAGE_NETWORK_MANAGER
+    select BR2_PACKAGE_MODEM_MANAGER
+    help
+      Android Auto Head Unit implementation for Raspberry Pi Zero 2 W.
+      Connects to ESP32 display via SPI and handles phone connection.

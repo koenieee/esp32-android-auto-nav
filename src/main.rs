@@ -26,7 +26,7 @@ use esp_idf_svc::wifi::{
     AccessPointConfiguration, AuthMethod, BlockingWifi, Configuration, EspWifi,
 };
 
-mod bluetooth;
+
 mod cert;
 mod channels;
 mod common;

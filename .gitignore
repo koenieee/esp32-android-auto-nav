@@ -5,3 +5,5 @@ Cargo.lock
 sdkconfig
 sdkconfig.old
 build/
+buildroot/
+build.log

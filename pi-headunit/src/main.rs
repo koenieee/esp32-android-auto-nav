@@ -297,8 +297,16 @@ async fn main() -> Result<()> {
     log::info!("=== Pi Zero 2 W Android Auto Head Unit ===");
     log::info!("Display: WT32-SC01 Plus (480×320) via SPI");
 
-    let display = spi_display::DisplayLink::new("/dev/spidev0.0")
-        .context("opening SPI display link")?;
+    // Retry loop for SPI device (it might not be ready immediately at boot)
+    let display = loop {
+        match spi_display::DisplayLink::new("/dev/spidev0.0") {
+            Ok(d) => break d,
+            Err(e) => {
+                log::warn!("Waiting for /dev/spidev0.0: {}", e);
+                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+            }
+        }
+    };
 
     log::info!("Waiting for ESP32 display...");
     if !display.wait_ready(5000) {
