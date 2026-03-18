@@ -11,6 +11,12 @@ sdkconfig
 sdkconfig.old
 *.log
 .dockerignore
+.cargo/
+temp_patch/
+test_float32x4.c
+test_math.c
+test_math.o
+fake-include/
 
 # Editor/System
 .DS_Store

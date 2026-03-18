@@ -4,6 +4,7 @@
 //! for the 480×320 display.
 
 use anyhow::{Context, Result};
+
 use ffmpeg_next as ffmpeg;
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{context::Context as Scaler, flag::Flags};
@@ -21,6 +22,13 @@ pub struct VideoDecoder {
     rgb565_buf: Vec<u8>,
 }
 
+// ffmpeg-next contexts contain raw pointers (*mut AVCodecContext, *mut SwsContext)
+// which are !Send / !Sync. However, we wrap them in a struct that we own,
+// and we wrap that struct in a Mutex in the main app.
+// It is safe to move the decoder/scaler between threads (Send) as long as
+// we don't access them concurrently (which Mutex prevents).
+unsafe impl Send for VideoDecoder {}
+
 impl VideoDecoder {
     pub fn new() -> Result<Self> {
         ffmpeg::init().unwrap();
@@ -36,9 +44,12 @@ impl VideoDecoder {
         
         log::info!("Using video decoder: {:?}", codec.name());
 
+        // Create a new context
         let context = ffmpeg::codec::context::Context::new();
-        let mut decoder = context.decoder().video()?;
-        let decoder = decoder.open_as(codec)?;
+        // Open the decoder with the codec first
+        let decoder = context.decoder().open_as(codec)?;
+        // Then get the video decoder view
+        let decoder = decoder.video()?;
 
         let rgb565_buf = vec![0u8; (DISPLAY_W * DISPLAY_H * 2) as usize];
 
@@ -105,6 +116,7 @@ impl VideoDecoder {
                 // EAGAIN or other non-fatal errors mean "feed me more data"
                 // ffmpeg-next errors are sometimes opaque, so we just return None
                 // unless it's a critical failure.
+                let _ = e; // suppress unused var warning
                 Ok(None)
             }
         }
