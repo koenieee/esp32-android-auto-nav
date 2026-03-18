@@ -25,12 +25,15 @@ done
 
 echo "🔨 Building $BIN_NAME for aarch64..."
 
-BUILD_TYPE="debug"
-BUILD_FLAG=""
+BUILD_TYPE="release"
+BUILD_FLAG="--release"
+
 if [ "$DEBUG_BUILD" = true ]; then
     BUILD_TYPE="debug"
     BUILD_FLAG=""
     echo "   (Debug build)"
+else
+    echo "   (Release build - optimized)"
 fi
 
 # Use Docker for compilation if available
@@ -53,10 +56,10 @@ if command -v docker &> /dev/null; then
         -e CXX_aarch64_unknown_linux_gnu="aarch64-buildroot-linux-gnu-g++" \
         -e AR_aarch64_unknown_linux_gnu="aarch64-buildroot-linux-gnu-ar" \
         -e RUSTFLAGS="-C linker=aarch64-buildroot-linux-gnu-gcc" \
+        -e CFLAGS_aarch64_unknown_linux_gnu="-march=armv8-a+crc+crypto" \
         -e PKG_CONFIG_PATH="/build/buildroot/output/host/aarch64-buildroot-linux-gnu/sysroot/usr/lib/pkgconfig" \
         -e PKG_CONFIG_SYSROOT_DIR="/build/buildroot/output/host/aarch64-buildroot-linux-gnu/sysroot" \
         -e BINDGEN_EXTRA_CLANG_ARGS="--sysroot=/build/buildroot/output/host/aarch64-buildroot-linux-gnu/sysroot --target=aarch64-linux-gnu -D__ARM_NEON -march=armv8-a+simd" \
-        -e AWS_LC_SYS_NO_ASM=1 \
         -e CRATE_CC_NO_DEFAULTS=1 \
         $IMAGE_NAME \
         cargo build $BUILD_FLAG --target aarch64-unknown-linux-gnu
