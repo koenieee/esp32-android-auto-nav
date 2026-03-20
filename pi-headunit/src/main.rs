@@ -283,6 +283,24 @@ impl AndroidAutoWirelessTrait for PiHeadUnit {
     }
 }
 
+// --- WiFi P2P info reader ---
+
+/// Read P2P WiFi details written by S50wifi-p2p init script.
+/// Returns (ssid, passphrase) or None if file doesn't exist.
+fn read_p2p_wifi_info() -> Option<(String, String)> {
+    let content = std::fs::read_to_string("/tmp/p2p-wifi-info").ok()?;
+    let mut ssid = None;
+    let mut psk = None;
+    for line in content.lines() {
+        if let Some(val) = line.strip_prefix("P2P_SSID=") {
+            ssid = Some(val.to_string());
+        } else if let Some(val) = line.strip_prefix("P2P_PSK=") {
+            psk = Some(val.to_string());
+        }
+    }
+    Some((ssid?, psk?))
+}
+
 // --- Touch polling task ---
 
 async fn touch_poll_task(
@@ -410,18 +428,22 @@ async fn main() -> Result<()> {
         }
     });
 
-    // WiFi network details — using Pi's wlan0 as AP (or static IP)
-    // Port 5277 is the standard AA wireless TCP port
+    // WiFi P2P details — read from /tmp/p2p-wifi-info written by S50wifi-p2p init script
+    // The P2P Group Owner creates a DIRECT-xx SSID; we read the actual values at runtime
+    let (p2p_ssid, p2p_psk) = read_p2p_wifi_info().unwrap_or_else(|| {
+        log::warn!("Could not read P2P info from /tmp/p2p-wifi-info, using defaults");
+        ("DIRECT-PiAA".to_string(), "androidauto".to_string())
+    });
     let network = NetworkInformation {
-        ssid: "PiAAHeadUnit".to_string(),
-        psk: "androidauto".to_string(),
+        ssid: p2p_ssid.clone(),
+        psk: p2p_psk,
         mac_addr: bt_address.clone(),
         ip: "192.168.4.1".to_string(),
         port: 5277,
         security_mode: android_auto::Bluetooth::SecurityMode::WPA2_PERSONAL,
-        ap_type: android_auto::Bluetooth::AccessPointType::STATIC,
+        ap_type: android_auto::Bluetooth::AccessPointType::DYNAMIC,
     };
-    log::info!("WiFi network: SSID={} IP={}:{}", network.ssid, network.ip, network.port);
+    log::info!("WiFi P2P: SSID={} IP={}:{}", network.ssid, network.ip, network.port);
 
     // Retry loop for SPI device (it might not be ready immediately at boot)
     let display = if use_dummy {
