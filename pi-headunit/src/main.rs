@@ -423,7 +423,7 @@ async fn main() -> Result<()> {
         bt_builder
             .build()
             .await
-            .context("Failed to open Bluetooth adapter")?,
+            .map_err(|e| anyhow::anyhow!("Failed to open Bluetooth adapter: {}", e))?,
     );
     log::info!("Bluetooth adapter ready");
 
