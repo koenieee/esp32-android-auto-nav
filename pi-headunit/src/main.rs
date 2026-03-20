@@ -286,19 +286,39 @@ impl AndroidAutoWirelessTrait for PiHeadUnit {
 // --- WiFi P2P info reader ---
 
 /// Read P2P WiFi details written by S50wifi-p2p init script.
-/// Returns (ssid, passphrase) or None if file doesn't exist.
+/// Returns (ssid, passphrase) or None if file is missing or credentials are empty.
 fn read_p2p_wifi_info() -> Option<(String, String)> {
     let content = std::fs::read_to_string("/tmp/p2p-wifi-info").ok()?;
     let mut ssid = None;
     let mut psk = None;
     for line in content.lines() {
         if let Some(val) = line.strip_prefix("P2P_SSID=") {
-            ssid = Some(val.to_string());
+            if !val.is_empty() {
+                ssid = Some(val.to_string());
+            }
         } else if let Some(val) = line.strip_prefix("P2P_PSK=") {
-            psk = Some(val.to_string());
+            if !val.is_empty() {
+                psk = Some(val.to_string());
+            }
         }
     }
     Some((ssid?, psk?))
+}
+
+/// Wait for P2P WiFi info file to appear with valid credentials.
+/// S50wifi-p2p writes this file atomically (via mv) before pi-headunit starts,
+/// but we retry in case of race conditions.
+fn wait_for_p2p_wifi_info() -> Option<(String, String)> {
+    for attempt in 0..30 {
+        if let Some(info) = read_p2p_wifi_info() {
+            return Some(info);
+        }
+        if attempt == 0 {
+            log::info!("Waiting for P2P WiFi info (/tmp/p2p-wifi-info)...");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    None
 }
 
 // --- Touch polling task ---
@@ -440,12 +460,14 @@ async fn main() -> Result<()> {
         }
     });
 
-    // WiFi P2P details — read from /tmp/p2p-wifi-info written by S50wifi-p2p init script
-    // The P2P Group Owner creates a DIRECT-xx SSID; we read the actual values at runtime
-    let (p2p_ssid, p2p_psk) = read_p2p_wifi_info().unwrap_or_else(|| {
-        log::warn!("Could not read P2P info from /tmp/p2p-wifi-info, using defaults");
+    // WiFi P2P details — read from /tmp/p2p-wifi-info written by S50wifi-p2p init script.
+    // The P2P Group Owner creates a DIRECT-xx SSID with a random passphrase.
+    // We wait up to 30s for the file to appear (handles race with S50wifi-p2p).
+    let (p2p_ssid, p2p_psk) = wait_for_p2p_wifi_info().unwrap_or_else(|| {
+        log::warn!("P2P WiFi info not available after 30s — using defaults. Phone may not connect!");
         ("DIRECT-PiAA".to_string(), "androidauto".to_string())
     });
+    log::info!("P2P credentials loaded: SSID={}", p2p_ssid);
     let network = NetworkInformation {
         ssid: p2p_ssid.clone(),
         psk: p2p_psk,
