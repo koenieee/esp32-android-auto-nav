@@ -34,6 +34,7 @@ anyhow = "1.0"
 
 # Bluetooth
 bluetooth-rust = "0.2"
+bluer = { version = "0.17", features = ["bluetoothd"] }
 
 # Shared SPI protocol
 spi-protocol = { path = "../spi-protocol" }

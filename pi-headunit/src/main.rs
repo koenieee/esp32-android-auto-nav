@@ -377,7 +377,25 @@ async fn main() -> Result<()> {
     }
 
     // --- Bluetooth adapter setup ---
+    // First, use bluer directly to power on + set pairable + set alias.
+    // bluetooth-rust's set_discoverable() alone isn't enough — the adapter must
+    // also be powered and pairable for phones to find and pair with us.
     log::info!("Initializing Bluetooth adapter...");
+    {
+        let session = bluer::Session::new().await.context("Failed to create BlueZ session")?;
+        let adapter = session.default_adapter().await.context("No Bluetooth adapter found")?;
+        adapter.set_powered(true).await.context("Failed to power on Bluetooth adapter")?;
+        adapter.set_pairable(true).await.context("Failed to set adapter pairable")?;
+        adapter.set_discoverable(true).await.context("Failed to set adapter discoverable")?;
+        adapter
+            .set_alias("Android Auto".to_string())
+            .await
+            .context("Failed to set adapter alias")?;
+        log::info!(
+            "Bluetooth adapter powered on, pairable, discoverable, alias='Android Auto'"
+        );
+    }
+    // Now build the bluetooth-rust adapter (registers agent + profile support)
     let (bt_host_tx, mut bt_host_rx) = mpsc::channel::<MessageToBluetoothHost>(5);
     let mut bt_builder = bluetooth_rust::BluetoothAdapterBuilder::new();
     bt_builder.with_sender(bt_host_tx);
@@ -387,13 +405,7 @@ async fn main() -> Result<()> {
             .await
             .context("Failed to open Bluetooth adapter")?,
     );
-
-    // Make adapter discoverable so phones can find us
-    bluetooth
-        .set_discoverable(true)
-        .await
-        .map_err(|_| anyhow::anyhow!("Failed to set Bluetooth discoverable"))?;
-    log::info!("Bluetooth adapter is discoverable");
+    log::info!("Bluetooth adapter ready");
 
     // Get adapter MAC address
     let bt_addresses = bluetooth.addresses().await;

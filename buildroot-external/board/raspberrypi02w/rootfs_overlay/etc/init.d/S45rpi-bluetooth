@@ -1,5 +1,7 @@
 #!/bin/sh
 # Initialize Raspberry Pi Bluetooth (Zero 2 W / 3 / 4)
+# Attaches BCM43430 on ttyAMA0 to BlueZ via hciattach.
+# Must run BEFORE bluetoothd (which needs an HCI device).
 
 case "$1" in
   start)
@@ -10,22 +12,30 @@ case "$1" in
     fi
 
     # Attach the UART to the BlueZ stack
-    # For Pi Zero 2 W with miniuart-bt overlay: Bluetooth is on ttyAMA0 (PL011)
-    # The baud rate 921600 is standard for BCM43xx
-    # We use '&' to run it in background just in case, but hciattach often forks
+    # BCM43430 on PL011 (ttyAMA0) at 921600 baud with flow control
     if [ -x /usr/bin/hciattach ]; then
-        /usr/bin/hciattach /dev/ttyAMA0 bcm43xx 921600 flow - &
+        /usr/bin/hciattach /dev/ttyAMA0 bcm43xx 921600 flow -
     elif [ -x /usr/libexec/bluetooth/hciattach ]; then
-        /usr/libexec/bluetooth/hciattach /dev/ttyAMA0 bcm43xx 921600 flow - &
-    elif [ -x /usr/local/bin/hciattach ]; then
-        /usr/local/bin/hciattach /dev/ttyAMA0 bcm43xx 921600 flow - &
+        /usr/libexec/bluetooth/hciattach /dev/ttyAMA0 bcm43xx 921600 flow -
     else
         echo "Error: hciattach not found"
+        exit 1
     fi
+
+    # Wait for hci0 to appear (hciattach needs a moment to load firmware)
+    tries=0
+    while [ $tries -lt 10 ]; do
+        if hciconfig hci0 > /dev/null 2>&1; then
+            echo "Bluetooth HCI device ready"
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
     ;;
   stop)
     echo "Stopping Raspberry Pi Bluetooth..."
-    killall hciattach
+    killall hciattach 2>/dev/null
     ;;
   restart|reload)
     "$0" stop
