@@ -50,8 +50,10 @@ if command -v docker &> /dev/null; then
     docker run --rm \
         -v "$(pwd):/build" \
         -w /build/pi-headunit \
-        -e PATH="/build/buildroot/output/host/bin:$PATH" \
+        -e PATH="/build/buildroot/output/host/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
         -e CARGO_HOME="/build/.cargo" \
+        -e CC_x86_64_unknown_linux_gnu="gcc" \
+        -e CXX_x86_64_unknown_linux_gnu="g++" \
         -e CC_aarch64_unknown_linux_gnu="aarch64-buildroot-linux-gnu-gcc" \
         -e CXX_aarch64_unknown_linux_gnu="aarch64-buildroot-linux-gnu-g++" \
         -e AR_aarch64_unknown_linux_gnu="aarch64-buildroot-linux-gnu-ar" \
@@ -59,12 +61,11 @@ if command -v docker &> /dev/null; then
         -e CFLAGS_aarch64_unknown_linux_gnu="-march=armv8-a+crc+crypto" \
         -e PKG_CONFIG_PATH="/build/buildroot/output/host/aarch64-buildroot-linux-gnu/sysroot/usr/lib/pkgconfig" \
         -e PKG_CONFIG_SYSROOT_DIR="/build/buildroot/output/host/aarch64-buildroot-linux-gnu/sysroot" \
-        -e BINDGEN_EXTRA_CLANG_ARGS="--sysroot=/build/buildroot/output/host/aarch64-buildroot-linux-gnu/sysroot --target=aarch64-linux-gnu -D__ARM_NEON -march=armv8-a+simd" \
-        -e CRATE_CC_NO_DEFAULTS=1 \
+        -e BINDGEN_EXTRA_CLANG_ARGS="--sysroot /build/buildroot/output/host/aarch64-buildroot-linux-gnu/sysroot --target=aarch64-linux-gnu" \
         $IMAGE_NAME \
         cargo build $BUILD_FLAG --target aarch64-unknown-linux-gnu
 
-    BIN_PATH="pi-headunit/target/aarch64-unknown-linux-gnu/$BUILD_TYPE/$BIN_NAME"
+    BIN_PATH="target/aarch64-unknown-linux-gnu/$BUILD_TYPE/$BIN_NAME"
     
 elif command -v cross &> /dev/null; then
     cross build $BUILD_FLAG --target aarch64-unknown-linux-gnu --manifest-path pi-headunit/Cargo.toml
@@ -84,14 +85,14 @@ fi
 
 echo "🚀 Deploying to $PI_HOST..."
 # Stop service, upload, restart
-ssh $PI_USER@$PI_HOST "systemctl stop pi-headunit || true"
+ssh $PI_USER@$PI_HOST "if command -v systemctl >/dev/null; then systemctl stop pi-headunit || true; else /etc/init.d/S99piheadunit stop || true; fi"
 scp $BIN_PATH $PI_USER@$PI_HOST:$REMOTE_PATH
-ssh $PI_USER@$PI_HOST "chmod +x $REMOTE_PATH && systemctl start pi-headunit"
+ssh $PI_USER@$PI_HOST "chmod +x $REMOTE_PATH && if command -v systemctl >/dev/null; then systemctl start pi-headunit; else /etc/init.d/S99piheadunit start; fi"
 
 echo "✅ Deployed and restarted!"
 echo "📜 Logs:"
 if [ "$WATCH_LOGS" = true ]; then
-    ssh $PI_USER@$PI_HOST "journalctl -u pi-headunit -f"
+    ssh $PI_USER@$PI_HOST "if command -v journalctl >/dev/null; then journalctl -u pi-headunit -f; else tail -f /var/log/messages; fi"
 else
-    ssh $PI_USER@$PI_HOST "journalctl -u pi-headunit -n 20 --no-pager"
+    ssh $PI_USER@$PI_HOST "if command -v journalctl >/dev/null; then journalctl -u pi-headunit -n 20 --no-pager; else tail -n 20 /var/log/messages; fi"
 fi

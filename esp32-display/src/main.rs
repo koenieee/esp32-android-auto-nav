@@ -105,7 +105,7 @@ fn touch_poll_loop(mut touch: touch::Touch<'_>) {
 /// - FillColor: header with color value
 fn spi_slave_loop(
     lcd: display::Display,
-    _ready_pin: PinDriver<'_, impl esp_idf_hal::gpio::OutputPin, esp_idf_hal::gpio::Output>,
+    mut ready_pin: PinDriver<'_, impl esp_idf_hal::gpio::OutputPin, esp_idf_hal::gpio::Output>,
 ) -> Result<()> {
     unsafe {
         // Configure SPI2 (FSPI) as slave
@@ -166,6 +166,9 @@ fn spi_slave_loop(
         let mut buf_idx: usize = 0;
 
         loop {
+            // Signal ready for new transaction
+            ready_pin.set_high()?;
+
             // Prepare a slave transaction to receive up to a full frame
             let mut trans: sys::spi_slave_transaction_t = std::mem::zeroed();
             trans.length = (proto::SPI_FRAME_SIZE * 8) as u32; // in bits
@@ -177,6 +180,10 @@ fn spi_slave_loop(
                 &mut trans,
                 sys::TickType_t::MAX,
             );
+            
+            // Transaction done (CS went high), signal busy
+            ready_pin.set_low()?;
+
             if ret != sys::ESP_OK {
                 log::warn!("SPI slave transaction failed: 0x{:x}", ret);
                 continue;

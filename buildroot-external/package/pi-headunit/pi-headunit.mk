@@ -44,7 +44,6 @@ PI_HEADUNIT_CARGO_ENV = \
 	CXX_aarch64_unknown_linux_gnu=$(TARGET_CXX) \
 	CC_aarch64-unknown-linux-gnu=$(TARGET_CC) \
 	CXX_aarch64-unknown-linux-gnu=$(TARGET_CXX) \
-	AWS_LC_SYS_NO_ASM=1 \
 	BINDGEN_EXTRA_CLANG_ARGS="$(TARGET_CFLAGS) --target=aarch64-linux-gnu -I$(STAGING_DIR)/usr/include" \
 	LDFLAGS_aarch64_unknown_linux_gnu="$(TARGET_LDFLAGS)"
 
@@ -52,12 +51,13 @@ define PI_HEADUNIT_BUILD_CMDS
 	$(TARGET_MAKE_ENV) env $(PI_HEADUNIT_CARGO_ENV) \
 		cargo build \
 		--manifest-path $(@D)/Cargo.toml \
-		--target aarch64-unknown-linux-gnu
+		--target aarch64-unknown-linux-gnu \
+		--release
 endef
 
 # Install the binary to target
 define PI_HEADUNIT_INSTALL_TARGET_CMDS
-	$(INSTALL) -D -m 0755 $(@D)/target/aarch64-unknown-linux-gnu/debug/pi-headunit \
+	$(INSTALL) -D -m 0755 $(@D)/target/aarch64-unknown-linux-gnu/release/pi-headunit \
 		$(TARGET_DIR)/usr/bin/pi-headunit
 endef
 

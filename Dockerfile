@@ -11,11 +11,14 @@ RUN apt-get update && apt-get install -y \
     binutils \
     build-essential \
     bzip2 \
+    clang \
+    libclang-dev \
     cpio \
     g++ \
     gcc \
     git \
     gzip \
+    kmod \
     locales \
     make \
     ncurses-dev \
@@ -29,6 +32,8 @@ RUN apt-get update && apt-get install -y \
     unzip \
     wget \
     file \
+    gawk \
+    golang \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Set locale

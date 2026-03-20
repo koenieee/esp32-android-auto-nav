@@ -23,12 +23,14 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use android_auto::{
-    AndroidAutoAudioInputTrait, AndroidAutoAudioOutputTrait, AndroidAutoConfiguration,
-    AndroidAutoInputChannelTrait, AndroidAutoMainTrait, AndroidAutoMessage,
-    AndroidAutoNavigationTrait, AndroidAutoSensorTrait, AndroidAutoVideoChannelTrait,
-    AudioChannelType, HeadUnitInfo, InputConfiguration, SendableAndroidAutoMessage,
-    SensorInformation, VideoConfiguration, Wifi,
+    AndroidAutoAudioInputTrait, AndroidAutoAudioOutputTrait, AndroidAutoBluetoothTrait,
+    AndroidAutoConfiguration, AndroidAutoInputChannelTrait, AndroidAutoMainTrait,
+    AndroidAutoMessage, AndroidAutoNavigationTrait, AndroidAutoSensorTrait,
+    AndroidAutoVideoChannelTrait, AndroidAutoWirelessTrait, AudioChannelType,
+    BluetoothInformation, HeadUnitInfo, InputConfiguration, NetworkInformation,
+    SendableAndroidAutoMessage, SensorInformation, VideoConfiguration, Wifi,
 };
+use bluetooth_rust::{BluetoothAdapterTrait, MessageToBluetoothHost};
 
 mod spi_display;
 mod video;
@@ -36,6 +38,7 @@ mod video;
 use spi_protocol::TouchAction;
 
 /// The head unit implementation.
+#[derive(Clone)]
 struct PiHeadUnit {
     /// SPI link to ESP32 display (protected for async access)
     display: Arc<Mutex<spi_display::DisplayLink>>,
@@ -54,11 +57,22 @@ struct PiHeadUnit {
     /// Channel for sending messages back to the phone
     message_tx: mpsc::Sender<SendableAndroidAutoMessage>,
     /// Receiver (taken once by get_receiver)
-    message_rx: Mutex<Option<mpsc::Receiver<SendableAndroidAutoMessage>>>,
+    message_rx: Arc<Mutex<Option<mpsc::Receiver<SendableAndroidAutoMessage>>>>,
+    /// Bluetooth adapter for wireless Android Auto
+    bluetooth: Arc<bluetooth_rust::BluetoothAdapter>,
+    /// Bluetooth adapter info (MAC address)
+    bt_info: BluetoothInformation,
+    /// WiFi network details for wireless Android Auto
+    network: Arc<NetworkInformation>,
 }
 
 impl PiHeadUnit {
-    fn new(display: spi_display::DisplayLink) -> Self {
+    fn new(
+        display: spi_display::DisplayLink,
+        bluetooth: Arc<bluetooth_rust::BluetoothAdapter>,
+        bt_address: String,
+        network: NetworkInformation,
+    ) -> Self {
         let (message_tx, message_rx) = mpsc::channel(64);
 
         let mut sensors = HashSet::new();
@@ -83,7 +97,12 @@ impl PiHeadUnit {
             focus_notify: Arc::new(Notify::new()),
             has_focus: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             message_tx,
-            message_rx: Mutex::new(Some(message_rx)),
+            message_rx: Arc::new(Mutex::new(Some(message_rx))),
+            bluetooth,
+            bt_info: BluetoothInformation {
+                address: bt_address,
+            },
+            network: Arc::new(network),
         }
     }
 }
@@ -114,6 +133,14 @@ impl AndroidAutoMainTrait for PiHeadUnit {
 
     fn supports_navigation(&self) -> Option<&dyn AndroidAutoNavigationTrait> {
         Some(self)
+    }
+
+    fn supports_bluetooth(&self) -> Option<&dyn AndroidAutoBluetoothTrait> {
+        Some(self)
+    }
+
+    fn supports_wireless(&self) -> Option<Arc<dyn AndroidAutoWirelessTrait>> {
+        Some(Arc::new(self.clone()))
     }
 }
 
@@ -229,6 +256,33 @@ impl AndroidAutoNavigationTrait for PiHeadUnit {
     async fn nagivation_status(&self, _status: Wifi::NavigationStatus) {}
 }
 
+// --- Bluetooth + Wireless trait implementations ---
+
+#[async_trait]
+impl AndroidAutoBluetoothTrait for PiHeadUnit {
+    async fn do_stuff(&self) {}
+
+    fn get_config(&self) -> &BluetoothInformation {
+        &self.bt_info
+    }
+}
+
+#[async_trait]
+impl AndroidAutoWirelessTrait for PiHeadUnit {
+    async fn setup_bluetooth_profile(
+        &self,
+        suggestions: &bluetooth_rust::BluetoothRfcommProfileSettings,
+    ) -> Result<bluetooth_rust::BluetoothRfcommProfile, String> {
+        self.bluetooth
+            .register_rfcomm_profile(suggestions.clone())
+            .await
+    }
+
+    fn get_wifi_details(&self) -> NetworkInformation {
+        self.network.as_ref().to_owned()
+    }
+}
+
 // --- Touch polling task ---
 
 async fn touch_poll_task(
@@ -294,16 +348,92 @@ async fn touch_poll_task(
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    let args: Vec<String> = std::env::args().collect();
+    let use_dummy = args.iter().any(|arg| arg == "--dummy");
+
     log::info!("=== Pi Zero 2 W Android Auto Head Unit ===");
-    log::info!("Display: WT32-SC01 Plus (480×320) via SPI");
+    if use_dummy {
+        log::info!("Display: DUMMY MODE (logging only, no SPI)");
+    } else {
+        log::info!("Display: WT32-SC01 Plus (480×320) via SPI");
+    }
+
+    // --- Bluetooth adapter setup ---
+    log::info!("Initializing Bluetooth adapter...");
+    let (bt_host_tx, mut bt_host_rx) = mpsc::channel::<MessageToBluetoothHost>(5);
+    let mut bt_builder = bluetooth_rust::BluetoothAdapterBuilder::new();
+    bt_builder.with_sender(bt_host_tx);
+    let bluetooth = Arc::new(
+        bt_builder
+            .build()
+            .await
+            .context("Failed to open Bluetooth adapter")?,
+    );
+
+    // Make adapter discoverable so phones can find us
+    bluetooth
+        .set_discoverable(true)
+        .await
+        .map_err(|_| anyhow::anyhow!("Failed to set Bluetooth discoverable"))?;
+    log::info!("Bluetooth adapter is discoverable");
+
+    // Get adapter MAC address
+    let bt_addresses = bluetooth.addresses().await;
+    let bt_address = bt_addresses
+        .first()
+        .map(|b| {
+            format!(
+                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                b[0], b[1], b[2], b[3], b[4], b[5]
+            )
+        })
+        .context("No Bluetooth adapter found")?;
+    log::info!("Bluetooth address: {}", bt_address);
+
+    // Handle passkey requests automatically (auto-accept for head unit use)
+    tokio::spawn(async move {
+        loop {
+            match bt_host_rx.recv().await {
+                Some(MessageToBluetoothHost::DisplayPasskey(key, sender)) => {
+                    log::info!("BT Passkey: {}", key);
+                    let _ = sender.send(bluetooth_rust::ResponseToPasskey::Yes).await;
+                }
+                Some(MessageToBluetoothHost::ConfirmPasskey(key, sender)) => {
+                    log::info!("BT Confirm passkey: {}", key);
+                    let _ = sender.send(bluetooth_rust::ResponseToPasskey::Yes).await;
+                }
+                Some(MessageToBluetoothHost::CancelDisplayPasskey) => {
+                    log::info!("BT passkey display cancelled");
+                }
+                None => break,
+            }
+        }
+    });
+
+    // WiFi network details — using Pi's wlan0 as AP (or static IP)
+    // Port 5277 is the standard AA wireless TCP port
+    let network = NetworkInformation {
+        ssid: "PiAAHeadUnit".to_string(),
+        psk: "androidauto".to_string(),
+        mac_addr: bt_address.clone(),
+        ip: "192.168.4.1".to_string(),
+        port: 5277,
+        security_mode: android_auto::Bluetooth::SecurityMode::WPA2_PERSONAL,
+        ap_type: android_auto::Bluetooth::AccessPointType::STATIC,
+    };
+    log::info!("WiFi network: SSID={} IP={}:{}", network.ssid, network.ip, network.port);
 
     // Retry loop for SPI device (it might not be ready immediately at boot)
-    let display = loop {
-        match spi_display::DisplayLink::new("/dev/spidev0.0") {
-            Ok(d) => break d,
-            Err(e) => {
-                log::warn!("Waiting for /dev/spidev0.0: {}", e);
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    let display = if use_dummy {
+        spi_display::DisplayLink::new_mock()
+    } else {
+        loop {
+            match spi_display::DisplayLink::new_spi("/dev/spidev0.0") {
+                Ok(d) => break d,
+                Err(e) => {
+                    log::warn!("Waiting for /dev/spidev0.0: {}", e);
+                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                }
             }
         }
     };
@@ -316,7 +446,7 @@ async fn main() -> Result<()> {
 
     let setup = android_auto::setup();
 
-    let head_unit = PiHeadUnit::new(display);
+    let head_unit = PiHeadUnit::new(display, bluetooth, bt_address, network);
     let display_clone = head_unit.display.clone();
     let message_tx = head_unit.message_tx.clone();
 

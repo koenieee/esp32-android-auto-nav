@@ -1,0 +1,40 @@
+#!/bin/sh
+# Load USB gadget serial module so /dev/ttyGS0 is available for login
+
+KVER=$(uname -r)
+MODDIR="/lib/modules/${KVER}/kernel/drivers/usb"
+
+case "$1" in
+  start)
+    echo "Loading USB gadget serial..."
+    # Try modprobe first (needs modules.dep), fall back to insmod
+    if modprobe g_serial 2>/dev/null; then
+        echo "g_serial loaded via modprobe"
+    else
+        echo "modprobe failed, trying insmod..."
+        # Load dependencies in order
+        for mod in \
+            ${MODDIR}/gadget/function/usb_f_serial.ko* \
+            ${MODDIR}/gadget/function/usb_f_acm.ko* \
+            ${MODDIR}/gadget/legacy/g_serial.ko*; do
+            [ -f "$mod" ] && insmod "$mod" 2>/dev/null
+        done
+    fi
+    # Run depmod if modules.dep is empty (fix for future modprobe calls)
+    if [ ! -s "/lib/modules/${KVER}/modules.dep" ]; then
+        depmod -a 2>/dev/null
+    fi
+    ;;
+  stop)
+    rmmod g_serial 2>/dev/null
+    ;;
+  restart|reload)
+    "$0" stop
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+esac
+
+exit $?

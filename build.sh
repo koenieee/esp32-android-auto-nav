@@ -57,7 +57,7 @@ fi
 echo "🔨 Building $BINARY_NAME (release)..."
 echo ""
 
-sudo podman run --rm \
+docker run --rm \
   --security-opt seccomp=unconfined \
   --net=host \
   --security-opt label=disable \

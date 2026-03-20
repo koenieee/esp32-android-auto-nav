@@ -1,0 +1,39 @@
+#!/bin/sh
+# Initialize Raspberry Pi Bluetooth (Zero 2 W / 3 / 4)
+
+case "$1" in
+  start)
+    echo "Initializing Raspberry Pi Bluetooth..."
+    # Ensure the device is unblocked
+    if [ -x /usr/sbin/rfkill ]; then
+        /usr/sbin/rfkill unblock bluetooth
+    fi
+
+    # Attach the UART to the BlueZ stack
+    # For Pi Zero 2 W with miniuart-bt overlay: Bluetooth is on ttyAMA0 (PL011)
+    # The baud rate 921600 is standard for BCM43xx
+    # We use '&' to run it in background just in case, but hciattach often forks
+    if [ -x /usr/bin/hciattach ]; then
+        /usr/bin/hciattach /dev/ttyAMA0 bcm43xx 921600 flow - &
+    elif [ -x /usr/libexec/bluetooth/hciattach ]; then
+        /usr/libexec/bluetooth/hciattach /dev/ttyAMA0 bcm43xx 921600 flow - &
+    elif [ -x /usr/local/bin/hciattach ]; then
+        /usr/local/bin/hciattach /dev/ttyAMA0 bcm43xx 921600 flow - &
+    else
+        echo "Error: hciattach not found"
+    fi
+    ;;
+  stop)
+    echo "Stopping Raspberry Pi Bluetooth..."
+    killall hciattach
+    ;;
+  restart|reload)
+    "$0" stop
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+esac
+
+exit $?
