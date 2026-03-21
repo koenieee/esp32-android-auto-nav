@@ -273,8 +273,18 @@ impl AndroidAutoWirelessTrait for PiHeadUnit {
         &self,
         suggestions: &bluetooth_rust::BluetoothRfcommProfileSettings,
     ) -> Result<bluetooth_rust::BluetoothRfcommProfile, String> {
+        // Override authorization: bluetooth-rust's agent doesn't implement
+        // AuthorizeService, so BlueZ silently rejects RFCOMM connections
+        // when require_authorization is true. Pairing already authenticates.
+        let mut settings = suggestions.clone();
+        settings.authorize = Some(false);
+        log::info!(
+            "Registering BT RFCOMM profile: UUID={}, channel={:?}",
+            settings.uuid,
+            settings.channel
+        );
         self.bluetooth
-            .register_rfcomm_profile(suggestions.clone())
+            .register_rfcomm_profile(settings)
             .await
     }
 

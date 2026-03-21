@@ -46,19 +46,7 @@ start() {
         exit 1
     fi
 
-    # Stop NetworkManager from managing wlan0 (it interferes with P2P)
-    if command -v nmcli > /dev/null 2>&1; then
-        nmcli device set "$P2P_IFACE" managed no 2>/dev/null || true
-    fi
-
-    # Ensure wpa_supplicant is running on wlan0 with P2P support
-    # Kill any existing wpa_supplicant (NetworkManager may have started one without P2P)
-    # and restart with our P2P-enabled config
-    if pgrep -f "wpa_supplicant.*${P2P_IFACE}" > /dev/null 2>&1; then
-        echo "Stopping existing wpa_supplicant..."
-        kill $(pgrep -f "wpa_supplicant.*${P2P_IFACE}") 2>/dev/null || true
-        sleep 1
-    fi
+    # Start wpa_supplicant with P2P support
     echo "Starting wpa_supplicant with P2P support..."
     wpa_supplicant -B -i "$P2P_IFACE" -D nl80211 \
         -c /etc/wpa_supplicant.conf
@@ -174,11 +162,6 @@ stop() {
     fi
 
     rm -f "$DNSMASQ_CONF" /tmp/p2p-wifi-info
-
-    # Re-enable NetworkManager management
-    if command -v nmcli > /dev/null 2>&1; then
-        nmcli device set "$P2P_IFACE" managed yes 2>/dev/null || true
-    fi
 }
 
 case "$1" in
