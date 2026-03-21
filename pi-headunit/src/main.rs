@@ -411,20 +411,58 @@ async fn main() -> Result<()> {
     // bluetooth-rust's set_discoverable() alone isn't enough — the adapter must
     // also be powered and pairable for phones to find and pair with us.
     log::info!("Initializing Bluetooth adapter...");
-    {
-        let session = bluer::Session::new().await.context("Failed to create BlueZ session")?;
-        let adapter = session.default_adapter().await.context("No Bluetooth adapter found")?;
-        adapter.set_powered(true).await.context("Failed to power on Bluetooth adapter")?;
-        adapter.set_pairable(true).await.context("Failed to set adapter pairable")?;
-        adapter.set_discoverable(true).await.context("Failed to set adapter discoverable")?;
-        adapter
-            .set_alias("Android Auto".to_string())
-            .await
-            .context("Failed to set adapter alias")?;
-        log::info!(
-            "Bluetooth adapter powered on, pairable, discoverable, alias='Android Auto'"
-        );
-    }
+    let bluer_session = bluer::Session::new().await.context("Failed to create BlueZ session")?;
+    let bluer_adapter = bluer_session.default_adapter().await.context("No Bluetooth adapter found")?;
+    bluer_adapter.set_powered(true).await.context("Failed to power on Bluetooth adapter")?;
+    bluer_adapter.set_pairable(true).await.context("Failed to set adapter pairable")?;
+    bluer_adapter.set_discoverable(true).await.context("Failed to set adapter discoverable")?;
+    bluer_adapter
+        .set_alias("Android Auto".to_string())
+        .await
+        .context("Failed to set adapter alias")?;
+    log::info!(
+        "Bluetooth adapter powered on, pairable, discoverable, alias='Android Auto'"
+    );
+
+    // Auto-trust any paired device so RFCOMM profile connections work.
+    // BlueZ sets Paired=true after passkey exchange but NOT Trusted=true.
+    // Without trust, profile connections may be rejected.
+    let trust_adapter = bluer_adapter.clone();
+    tokio::spawn(async move {
+        use futures::StreamExt;
+        // First, trust all already-paired devices
+        if let Ok(addrs) = trust_adapter.device_addresses().await {
+            for addr in addrs {
+                if let Ok(device) = trust_adapter.device(addr) {
+                    if device.is_paired().await.unwrap_or(false)
+                        && !device.is_trusted().await.unwrap_or(true)
+                    {
+                        log::info!("Auto-trusting already-paired device: {}", addr);
+                        let _ = device.set_trusted(true).await;
+                    }
+                }
+            }
+        }
+        // Then watch for new device events
+        match trust_adapter.events().await {
+            Ok(mut events) => {
+                while let Some(event) = events.next().await {
+                    if let bluer::AdapterEvent::DeviceAdded(addr) = event {
+                        if let Ok(device) = trust_adapter.device(addr) {
+                            // Wait briefly for pairing to complete
+                            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                            if device.is_paired().await.unwrap_or(false) {
+                                log::info!("Auto-trusting newly paired device: {}", addr);
+                                let _ = device.set_trusted(true).await;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => log::warn!("Could not watch adapter events for auto-trust: {}", e),
+        }
+    });
+
     // Now build the bluetooth-rust adapter (registers agent + profile support)
     let (bt_host_tx, mut bt_host_rx) = mpsc::channel::<MessageToBluetoothHost>(5);
     let mut bt_builder = bluetooth_rust::BluetoothAdapterBuilder::new();
