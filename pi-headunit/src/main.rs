@@ -449,8 +449,11 @@ async fn main() -> Result<()> {
                     let _ = sender.send(bluetooth_rust::ResponseToPasskey::Yes).await;
                 }
                 Some(MessageToBluetoothHost::ConfirmPasskey(key, sender)) => {
-                    log::info!("BT Confirm passkey: {}", key);
-                    let _ = sender.send(bluetooth_rust::ResponseToPasskey::Yes).await;
+                    log::info!("BT Confirm passkey: {} — auto-accepting", key);
+                    match sender.send(bluetooth_rust::ResponseToPasskey::Yes).await {
+                        Ok(_) => log::info!("BT passkey confirmed successfully"),
+                        Err(_) => log::error!("BT passkey confirmation failed — channel closed"),
+                    }
                 }
                 Some(MessageToBluetoothHost::CancelDisplayPasskey) => {
                     log::info!("BT passkey display cancelled");
