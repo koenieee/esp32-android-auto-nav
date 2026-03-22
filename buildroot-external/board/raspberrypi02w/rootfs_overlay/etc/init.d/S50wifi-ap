@@ -1,0 +1,147 @@
+#!/bin/sh
+#
+# S50wifi-ap — WiFi Access Point for Android Auto wireless
+#
+# Creates a standard WiFi AP using hostapd. The phone connects to this AP
+# after receiving credentials over Bluetooth RFCOMM.
+# Reference: WirelessAndroidAutoDongle, openauto projects all use standard AP.
+#
+
+IFACE="wlan0"
+AP_IP="192.168.43.1"
+AP_NETMASK="255.255.255.0"
+AP_SSID="AndroidAutoWiFi"
+AP_PSK="androidauto123"
+HOSTAPD_CONF="/tmp/hostapd.conf"
+HOSTAPD_PID="/var/run/hostapd.pid"
+DNSMASQ_CONF="/tmp/dnsmasq-ap.conf"
+DNSMASQ_PID="/var/run/dnsmasq-ap.pid"
+WIFI_INFO="/tmp/wifi-ap-info"
+
+wait_for_interface() {
+    local tries=0
+    while [ $tries -lt 30 ]; do
+        if ip link show "$IFACE" > /dev/null 2>&1; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+start() {
+    echo "Setting up WiFi Access Point for Android Auto..."
+
+    # Unblock WiFi radio
+    if [ -x /usr/sbin/rfkill ]; then
+        /usr/sbin/rfkill unblock wifi
+    fi
+
+    # Wait for wlan0 (brcmfmac module may load late)
+    if ! wait_for_interface; then
+        echo "ERROR: $IFACE did not appear after 30s"
+        exit 1
+    fi
+
+    # Kill any existing wpa_supplicant on this interface
+    killall wpa_supplicant 2>/dev/null
+    sleep 1
+
+    # Get the MAC address for BSSID
+    BSSID=$(ip link show "$IFACE" | grep link/ether | awk '{print $2}')
+
+    # Configure the interface with static IP
+    ip addr flush dev "$IFACE"
+    ip addr add "$AP_IP/24" dev "$IFACE"
+    ip link set "$IFACE" up
+
+    # Create hostapd configuration
+    cat > "$HOSTAPD_CONF" <<EOF
+interface=$IFACE
+driver=nl80211
+ssid=$AP_SSID
+hw_mode=g
+channel=6
+wmm_enabled=0
+macaddr_acl=0
+auth_algs=1
+wpa=2
+wpa_passphrase=$AP_PSK
+wpa_key_mgmt=WPA-PSK
+wpa_pairwise=CCMP
+rsn_pairwise=CCMP
+EOF
+
+    # Start hostapd
+    echo "Starting hostapd..."
+    hostapd -B -P "$HOSTAPD_PID" "$HOSTAPD_CONF"
+    if [ $? -ne 0 ]; then
+        echo "ERROR: hostapd failed to start"
+        exit 1
+    fi
+    sleep 2
+    echo "hostapd running (PID $(cat $HOSTAPD_PID 2>/dev/null))"
+
+    # Create dnsmasq config for DHCP
+    cat > "$DNSMASQ_CONF" <<EOF
+interface=$IFACE
+bind-interfaces
+dhcp-range=192.168.43.10,192.168.43.50,12h
+dhcp-option=3,$AP_IP
+dhcp-option=6,$AP_IP
+no-resolv
+EOF
+
+    # Start dnsmasq for DHCP
+    dnsmasq --conf-file="$DNSMASQ_CONF" --pid-file="$DNSMASQ_PID" &
+    sleep 1
+    echo "DHCP server running on $IFACE"
+
+    # Write AP details for pi-headunit to read
+    cat > "${WIFI_INFO}.tmp" <<EOF
+SSID=$AP_SSID
+PSK=$AP_PSK
+BSSID=$BSSID
+IP=$AP_IP
+PORT=5277
+EOF
+    mv "${WIFI_INFO}.tmp" "$WIFI_INFO"
+
+    echo "WiFi AP ready: SSID=$AP_SSID IP=$AP_IP"
+}
+
+stop() {
+    echo "Stopping WiFi Access Point..."
+
+    if [ -f "$HOSTAPD_PID" ]; then
+        kill "$(cat $HOSTAPD_PID)" 2>/dev/null
+        rm -f "$HOSTAPD_PID"
+    fi
+
+    if [ -f "$DNSMASQ_PID" ]; then
+        kill "$(cat $DNSMASQ_PID)" 2>/dev/null
+        rm -f "$DNSMASQ_PID"
+    fi
+
+    rm -f "$HOSTAPD_CONF" "$DNSMASQ_CONF" "$WIFI_INFO"
+}
+
+case "$1" in
+    start)
+        start
+        ;;
+    stop)
+        stop
+        ;;
+    restart|reload)
+        stop
+        sleep 1
+        start
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        exit 1
+esac
+
+exit $?

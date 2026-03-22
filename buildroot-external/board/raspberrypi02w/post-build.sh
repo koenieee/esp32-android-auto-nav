@@ -46,10 +46,11 @@ rm -f "${TARGET_DIR}/etc/init.d/S30usb-gadget"
 # (Kernel serdev would need CONFIG_SERIAL_DEV_BUS + CONFIG_BT_BCM which we don't set.)
 
 # Remove NetworkManager and ModemManager — we don't need them.
-# wpa_supplicant is managed directly by S50wifi-p2p for WiFi Direct P2P.
+# WiFi is managed by hostapd (S50wifi-ap) for the Android Auto WiFi AP.
 # Buildroot doesn't clean up deselected packages from the target, so we do it here.
 rm -f "${TARGET_DIR}/etc/init.d/S45network-manager"
 rm -f "${TARGET_DIR}/etc/init.d/S44modem-manager"
+rm -f "${TARGET_DIR}/etc/init.d/S50wifi-p2p"
 rm -f "${TARGET_DIR}/usr/sbin/NetworkManager"
 rm -f "${TARGET_DIR}/usr/bin/nmcli"
 rm -f "${TARGET_DIR}/usr/bin/nmtui"

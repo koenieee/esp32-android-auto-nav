@@ -15,7 +15,7 @@
 //! ```
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -63,7 +63,7 @@ struct PiHeadUnit {
     /// Bluetooth adapter info (MAC address)
     bt_info: BluetoothInformation,
     /// WiFi network details for wireless Android Auto
-    network: Arc<NetworkInformation>,
+    network: Arc<RwLock<NetworkInformation>>,
 }
 
 impl PiHeadUnit {
@@ -71,7 +71,7 @@ impl PiHeadUnit {
         display: spi_display::DisplayLink,
         bluetooth: Arc<bluetooth_rust::BluetoothAdapter>,
         bt_address: String,
-        network: NetworkInformation,
+        network: Arc<RwLock<NetworkInformation>>,
     ) -> Self {
         let (message_tx, message_rx) = mpsc::channel(64);
 
@@ -102,7 +102,7 @@ impl PiHeadUnit {
             bt_info: BluetoothInformation {
                 address: bt_address,
             },
-            network: Arc::new(network),
+            network,
         }
     }
 }
@@ -275,99 +275,58 @@ impl AndroidAutoWirelessTrait for PiHeadUnit {
     ) -> Result<bluetooth_rust::BluetoothRfcommProfile, String> {
         let mut settings = suggestions.clone();
         settings.authorize = Some(false);
-        // Provide explicit SDP record — BlueZ auto-generated records lack the
-        // BrowseGroupList (0x0005), making the service invisible to SDP browsing.
-        // The phone's Android Auto app won't find the RFCOMM service without it.
-        settings.sdp_record = Some(format!(
-            r#"<?xml version="1.0" encoding="UTF-8" ?>
-<record>
-  <attribute id="0x0001">
-    <sequence>
-      <uuid value="{uuid}"/>
-    </sequence>
-  </attribute>
-  <attribute id="0x0004">
-    <sequence>
-      <sequence>
-        <uuid value="0x0100"/>
-      </sequence>
-      <sequence>
-        <uuid value="0x0003"/>
-        <uint8 value="{channel:#04x}"/>
-      </sequence>
-    </sequence>
-  </attribute>
-  <attribute id="0x0005">
-    <sequence>
-      <uuid value="0x1002"/>
-    </sequence>
-  </attribute>
-  <attribute id="0x0009">
-    <sequence>
-      <sequence>
-        <uuid value="0x1101"/>
-        <uint16 value="0x0102"/>
-      </sequence>
-    </sequence>
-  </attribute>
-  <attribute id="0x0100">
-    <text value="Android Auto Wireless"/>
-  </attribute>
-</record>"#,
-            uuid = settings.uuid,
-            channel = settings.channel.unwrap_or(22),
-        ));
+        settings.authenticate = Some(true);
+        // Don't provide custom SDP record — BlueZ will auto-generate one
+        // now that bluetooth-rust sets Role::Server. BlueZ handles the
+        // BrowseGroupList and ProtocolDescriptorList correctly for server profiles.
         log::info!(
-            "Registering BT RFCOMM profile: UUID={}, channel={:?}, with explicit SDP record",
+            "Registering BT RFCOMM profile: UUID={}, channel={:?}, auth={:?}, role=server",
             settings.uuid,
-            settings.channel
+            settings.channel,
+            settings.authenticate,
         );
-        self.bluetooth
-            .register_rfcomm_profile(settings)
-            .await
+        match self.bluetooth.register_rfcomm_profile(settings).await {
+            Ok(profile) => {
+                log::info!("BT RFCOMM profile registered successfully!");
+                Ok(profile)
+            }
+            Err(e) => {
+                log::error!("BT RFCOMM profile registration FAILED: {}", e);
+                Err(e)
+            }
+        }
     }
 
     fn get_wifi_details(&self) -> NetworkInformation {
-        self.network.as_ref().to_owned()
+        self.network.read().unwrap().clone()
     }
 }
 
-// --- WiFi P2P info reader ---
+// --- WiFi AP info reader ---
 
-/// Read P2P WiFi details written by S50wifi-p2p init script.
-/// Returns (ssid, passphrase) or None if file is missing or credentials are empty.
-fn read_p2p_wifi_info() -> Option<(String, String)> {
-    let content = std::fs::read_to_string("/tmp/p2p-wifi-info").ok()?;
+/// Read WiFi AP details written by S50wifi-ap init script.
+/// Returns (ssid, passphrase, bssid) or None if file is missing or credentials are empty.
+fn read_wifi_ap_info() -> Option<(String, String, String)> {
+    let content = std::fs::read_to_string("/tmp/wifi-ap-info").ok()?;
     let mut ssid = None;
     let mut psk = None;
+    let mut bssid = None;
     for line in content.lines() {
-        if let Some(val) = line.strip_prefix("P2P_SSID=") {
+        if let Some(val) = line.strip_prefix("SSID=") {
             if !val.is_empty() {
                 ssid = Some(val.to_string());
             }
-        } else if let Some(val) = line.strip_prefix("P2P_PSK=") {
+        } else if let Some(val) = line.strip_prefix("PSK=") {
             if !val.is_empty() {
                 psk = Some(val.to_string());
             }
+        } else if let Some(val) = line.strip_prefix("BSSID=") {
+            if !val.is_empty() {
+                bssid = Some(val.to_string());
+            }
         }
     }
-    Some((ssid?, psk?))
-}
-
-/// Wait for P2P WiFi info file to appear with valid credentials.
-/// S50wifi-p2p writes this file atomically (via mv) before pi-headunit starts,
-/// but we retry in case of race conditions.
-fn wait_for_p2p_wifi_info() -> Option<(String, String)> {
-    for attempt in 0..30 {
-        if let Some(info) = read_p2p_wifi_info() {
-            return Some(info);
-        }
-        if attempt == 0 {
-            log::info!("Waiting for P2P WiFi info (/tmp/p2p-wifi-info)...");
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-    None
+    Some((ssid?, psk?, bssid.unwrap_or_default()))
 }
 
 // --- Touch polling task ---
@@ -446,33 +405,33 @@ async fn main() -> Result<()> {
     }
 
     // --- Bluetooth adapter setup ---
-    // First, use bluer directly to power on + set pairable + set alias.
+    // Use bluer directly to power on + set pairable + set alias + trust paired devices.
     // bluetooth-rust's set_discoverable() alone isn't enough — the adapter must
     // also be powered and pairable for phones to find and pair with us.
+    // IMPORTANT: We create a temporary bluer session, configure the adapter,
+    // then DROP it before bluetooth-rust creates its own session. Having two
+    // concurrent bluer sessions causes D-Bus agent conflicts.
     log::info!("Initializing Bluetooth adapter...");
-    let bluer_session = bluer::Session::new().await.context("Failed to create BlueZ session")?;
-    let bluer_adapter = bluer_session.default_adapter().await.context("No Bluetooth adapter found")?;
-    bluer_adapter.set_powered(true).await.context("Failed to power on Bluetooth adapter")?;
-    bluer_adapter.set_pairable(true).await.context("Failed to set adapter pairable")?;
-    bluer_adapter.set_discoverable(true).await.context("Failed to set adapter discoverable")?;
-    bluer_adapter
-        .set_alias("Android Auto".to_string())
-        .await
-        .context("Failed to set adapter alias")?;
-    log::info!(
-        "Bluetooth adapter powered on, pairable, discoverable, alias='Android Auto'"
-    );
+    {
+        let bluer_session = bluer::Session::new().await.context("Failed to create BlueZ session")?;
+        let bluer_adapter = bluer_session.default_adapter().await.context("No Bluetooth adapter found")?;
+        bluer_adapter.set_powered(true).await.context("Failed to power on Bluetooth adapter")?;
+        bluer_adapter.set_pairable(true).await.context("Failed to set adapter pairable")?;
+        bluer_adapter.set_discoverable(true).await.context("Failed to set adapter discoverable")?;
+        bluer_adapter
+            .set_alias("Android Auto".to_string())
+            .await
+            .context("Failed to set adapter alias")?;
+        log::info!(
+            "Bluetooth adapter powered on, pairable, discoverable, alias='Android Auto'"
+        );
 
-    // Auto-trust any paired device so RFCOMM profile connections work.
-    // BlueZ sets Paired=true after passkey exchange but NOT Trusted=true.
-    // Without trust, profile connections may be rejected.
-    let trust_adapter = bluer_adapter.clone();
-    tokio::spawn(async move {
-        use futures::StreamExt;
-        // First, trust all already-paired devices
-        if let Ok(addrs) = trust_adapter.device_addresses().await {
+        // Auto-trust all already-paired devices so RFCOMM connections work.
+        // BlueZ sets Paired=true after passkey exchange but NOT Trusted=true.
+        // Without trust, profile connections may require extra authorization.
+        if let Ok(addrs) = bluer_adapter.device_addresses().await {
             for addr in addrs {
-                if let Ok(device) = trust_adapter.device(addr) {
+                if let Ok(device) = bluer_adapter.device(addr) {
                     if device.is_paired().await.unwrap_or(false)
                         && !device.is_trusted().await.unwrap_or(true)
                     {
@@ -482,27 +441,13 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        // Then watch for new device events
-        match trust_adapter.events().await {
-            Ok(mut events) => {
-                while let Some(event) = events.next().await {
-                    if let bluer::AdapterEvent::DeviceAdded(addr) = event {
-                        if let Ok(device) = trust_adapter.device(addr) {
-                            // Wait briefly for pairing to complete
-                            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                            if device.is_paired().await.unwrap_or(false) {
-                                log::info!("Auto-trusting newly paired device: {}", addr);
-                                let _ = device.set_trusted(true).await;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => log::warn!("Could not watch adapter events for auto-trust: {}", e),
-        }
-    });
+        // Adapter settings (powered, pairable, discoverable, alias) persist in BlueZ
+        // across D-Bus sessions, so they remain even after we drop this session.
+        log::info!("Dropping temporary bluer session before bluetooth-rust init");
+    }
 
-    // Now build the bluetooth-rust adapter (registers agent + profile support)
+    // Now build the bluetooth-rust adapter (registers its own bluer session + agent)
+    // This MUST be the only active bluer session to avoid D-Bus agent conflicts.
     let (bt_host_tx, mut bt_host_rx) = mpsc::channel::<MessageToBluetoothHost>(5);
     let mut bt_builder = bluetooth_rust::BluetoothAdapterBuilder::new();
     bt_builder.with_sender(bt_host_tx);
@@ -512,7 +457,7 @@ async fn main() -> Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to open Bluetooth adapter: {}", e))?,
     );
-    log::info!("Bluetooth adapter ready");
+    log::info!("Bluetooth adapter ready (agent registered)");
 
     // Get adapter MAC address
     let bt_addresses = bluetooth.addresses().await;
@@ -550,24 +495,38 @@ async fn main() -> Result<()> {
         }
     });
 
-    // WiFi P2P details — read from /tmp/p2p-wifi-info written by S50wifi-p2p init script.
-    // The P2P Group Owner creates a DIRECT-xx SSID with a random passphrase.
-    // We wait up to 30s for the file to appear (handles race with S50wifi-p2p).
-    let (p2p_ssid, p2p_psk) = wait_for_p2p_wifi_info().unwrap_or_else(|| {
-        log::warn!("P2P WiFi info not available after 30s — using defaults. Phone may not connect!");
-        ("DIRECT-PiAA".to_string(), "androidauto".to_string())
-    });
-    log::info!("P2P credentials loaded: SSID={}", p2p_ssid);
-    let network = NetworkInformation {
-        ssid: p2p_ssid.clone(),
-        psk: p2p_psk,
+    // WiFi AP details — read from /tmp/wifi-ap-info written by S50wifi-ap init script.
+    // hostapd creates a standard WiFi AP (not P2P/Direct — reference AA implementations
+    // all use standard AP mode, which is simpler and more compatible).
+    // We start with placeholder credentials, then update asynchronously.
+    let network_info = Arc::new(RwLock::new(NetworkInformation {
+        ssid: "AndroidAutoWiFi".to_string(),
+        psk: "androidauto123".to_string(),
         mac_addr: bt_address.clone(),
-        ip: "192.168.4.1".to_string(),
+        ip: "192.168.43.1".to_string(),
         port: 5277,
         security_mode: android_auto::Bluetooth::SecurityMode::WPA2_PERSONAL,
-        ap_type: android_auto::Bluetooth::AccessPointType::DYNAMIC,
-    };
-    log::info!("WiFi P2P: SSID={} IP={}:{}", network.ssid, network.ip, network.port);
+        ap_type: android_auto::Bluetooth::AccessPointType::STATIC,
+    }));
+
+    let network_update = network_info.clone();
+    tokio::spawn(async move {
+        log::info!("Waiting for WiFi AP info (/tmp/wifi-ap-info)...");
+        loop {
+            if let Some((ssid, psk, bssid)) = read_wifi_ap_info() {
+                if let Ok(mut lock) = network_update.write() {
+                    lock.ssid = ssid.clone();
+                    lock.psk = psk;
+                    if !bssid.is_empty() {
+                        lock.mac_addr = bssid;
+                    }
+                    log::info!("WiFi AP credentials loaded: SSID={}", ssid);
+                }
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        }
+    });
 
     // Retry loop for SPI device (it might not be ready immediately at boot)
     let display = if use_dummy {
@@ -592,7 +551,7 @@ async fn main() -> Result<()> {
 
     let setup = android_auto::setup();
 
-    let head_unit = PiHeadUnit::new(display, bluetooth, bt_address, network);
+    let head_unit = PiHeadUnit::new(display, bluetooth, bt_address, network_info);
     let display_clone = head_unit.display.clone();
     let message_tx = head_unit.message_tx.clone();
 
