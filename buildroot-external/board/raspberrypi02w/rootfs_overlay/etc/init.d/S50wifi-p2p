@@ -43,8 +43,8 @@ start() {
 
     # Wait for wlan0 (brcmfmac module may load late)
     if ! wait_for_interface; then
-        echo "ERROR: $IFACE did not appear after 30s"
-        exit 1
+        echo "ERROR: $IFACE did not appear after 30s — WiFi P2P disabled"
+        return 1
     fi
 
     # Ensure the ctrl_interface directory exists
@@ -58,10 +58,9 @@ start() {
     echo "Starting wpa_supplicant with P2P support..."
     wpa_supplicant -B -i "$IFACE" -D nl80211 -c /etc/wpa_supplicant.conf
     if [ $? -ne 0 ]; then
-        echo "ERROR: wpa_supplicant failed to start"
-        echo "Checking if ctrl_interface is compiled in..."
+        echo "ERROR: wpa_supplicant failed to start — WiFi P2P disabled"
         wpa_cli -i "$IFACE" status 2>&1 || true
-        exit 1
+        return 1
     fi
 
     # Wait for wpa_supplicant control interface to be ready
@@ -76,8 +75,8 @@ start() {
     done
 
     if ! wpa_cli -i "$IFACE" status > /dev/null 2>&1; then
-        echo "ERROR: wpa_supplicant control interface not responding"
-        exit 1
+        echo "ERROR: wpa_supplicant control interface not responding — WiFi P2P disabled"
+        return 1
     fi
 
     # Remove any existing P2P group first
@@ -106,12 +105,12 @@ start() {
     done
 
     if [ -z "$p2p_if" ]; then
-        echo "ERROR: P2P group interface did not appear after 20s"
+        echo "ERROR: P2P group interface did not appear after 20s — WiFi P2P disabled"
         echo "wpa_cli status:"
         wpa_cli -i "$IFACE" status 2>&1 || true
         echo "iw dev output:"
         iw dev 2>&1 || true
-        exit 1
+        return 1
     fi
 
     echo "$p2p_if" > "$P2P_STATE"
@@ -159,14 +158,17 @@ start() {
     cat > "$DNSMASQ_CONF" <<EOF
 interface=$p2p_if
 bind-interfaces
+no-dhcp-interface=lo,$IFACE
+domain-needed
+bogus-priv
 dhcp-range=192.168.4.10,192.168.4.50,12h
 dhcp-option=3,$P2P_IP
 dhcp-option=6,$P2P_IP
 no-resolv
 EOF
 
-    # Start dnsmasq as DHCP server for P2P clients
-    dnsmasq --conf-file="$DNSMASQ_CONF" --pid-file="$DNSMASQ_PID" &
+    # Start dnsmasq as DHCP server for P2P clients (daemonizes on its own)
+    dnsmasq --conf-file="$DNSMASQ_CONF" --pid-file="$DNSMASQ_PID"
     sleep 1
 
     if [ -f "$DNSMASQ_PID" ]; then
@@ -209,7 +211,7 @@ stop() {
 
 case "$1" in
     start)
-        start
+        start || echo "WARNING: WiFi P2P setup failed — BT still available"
         ;;
     stop)
         stop

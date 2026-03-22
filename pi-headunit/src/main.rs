@@ -304,7 +304,7 @@ impl AndroidAutoWirelessTrait for PiHeadUnit {
 
 // --- WiFi AP info reader ---
 
-/// Read WiFi AP details written by S50wifi-ap init script.
+/// Read WiFi AP details written by S50wifi-p2p init script.
 /// Returns (ssid, passphrase, bssid) or None if file is missing or credentials are empty.
 fn read_wifi_ap_info() -> Option<(String, String, String)> {
     let content = std::fs::read_to_string("/tmp/wifi-ap-info").ok()?;
@@ -500,7 +500,7 @@ async fn main() -> Result<()> {
     // We start with placeholder credentials, then update asynchronously.
     let network_info = Arc::new(RwLock::new(NetworkInformation {
         ssid: "DIRECT-AAHead".to_string(),
-        psk: "androidauto".to_string(),
+        psk: "placeholder".to_string(),
         mac_addr: bt_address.clone(),
         ip: "192.168.4.1".to_string(),
         port: 5277,
