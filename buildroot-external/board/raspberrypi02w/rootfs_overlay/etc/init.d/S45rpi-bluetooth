@@ -1,8 +1,11 @@
 #!/bin/sh
 # Initialize Raspberry Pi Bluetooth (Zero 2 W / 3 / 4)
-# The kernel serdev driver may auto-attach BCM43430 on ttyAMA0.
-# If not, we use hciattach as fallback.
+# The kernel serdev driver (hci_uart_bcm) auto-attaches BCM43430 via GPIO 42.
+# On power-cycle (not clean reboot), the chip may be in a stale UART state.
+# We detect this and do a hardware reset via GPIO 42 unbind/rebind cycle.
 
+BT_GPIO=42
+SERDEV_DRIVER="hci_uart_bcm"
 HCIATTACH=""
 
 find_hciattach() {
@@ -11,6 +14,73 @@ find_hciattach() {
     elif [ -x /usr/libexec/bluetooth/hciattach ]; then
         HCIATTACH=/usr/libexec/bluetooth/hciattach
     fi
+}
+
+# Find the serdev device bound to hci_uart_bcm
+find_serdev_device() {
+    for dev in /sys/bus/serial/devices/*; do
+        [ -d "$dev" ] || continue
+        if [ -e "$dev/driver" ]; then
+            driver=$(basename $(readlink "$dev/driver" 2>/dev/null) 2>/dev/null)
+            if [ "$driver" = "$SERDEV_DRIVER" ]; then
+                basename "$dev"
+                return 0
+            fi
+        fi
+    done
+    # Also check for unbound devices (driver probe failed)
+    for dev in /sys/bus/serial/devices/*; do
+        [ -d "$dev" ] || continue
+        if [ ! -e "$dev/driver" ]; then
+            basename "$dev"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Hardware-reset BCM43430 by toggling GPIO 42 (shutdown pin)
+# Unbinds serdev first to release the GPIO, then rebinds after reset.
+hw_reset_bt() {
+    echo "Hardware-resetting BCM43430 via GPIO $BT_GPIO..."
+
+    SERDEV_DEV=$(find_serdev_device)
+
+    # Unbind serdev driver to release GPIO 42
+    if [ -n "$SERDEV_DEV" ] && [ -e "/sys/bus/serial/drivers/$SERDEV_DRIVER/$SERDEV_DEV" ]; then
+        echo "Unbinding $SERDEV_DEV from $SERDEV_DRIVER..."
+        echo "$SERDEV_DEV" > "/sys/bus/serial/drivers/$SERDEV_DRIVER/unbind" 2>/dev/null
+        sleep 0.3
+    fi
+
+    # Toggle GPIO 42: LOW (power off) → wait → HIGH (power on) → wait
+    echo $BT_GPIO > /sys/class/gpio/export 2>/dev/null
+    echo out > /sys/class/gpio/gpio${BT_GPIO}/direction 2>/dev/null
+    echo 0 > /sys/class/gpio/gpio${BT_GPIO}/value 2>/dev/null
+    sleep 0.5
+    echo 1 > /sys/class/gpio/gpio${BT_GPIO}/value 2>/dev/null
+    sleep 0.5
+    echo $BT_GPIO > /sys/class/gpio/unexport 2>/dev/null
+
+    # Rebind serdev driver — triggers fresh probe with clean chip
+    if [ -n "$SERDEV_DEV" ]; then
+        echo "Rebinding $SERDEV_DEV to $SERDEV_DRIVER..."
+        echo "$SERDEV_DEV" > "/sys/bus/serial/drivers/$SERDEV_DRIVER/bind" 2>/dev/null
+        sleep 2
+    fi
+}
+
+wait_for_hci0() {
+    max_wait=$1
+    tries=0
+    while [ $tries -lt $max_wait ]; do
+        if hciconfig hci0 > /dev/null 2>&1; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
 }
 
 case "$1" in
@@ -22,93 +92,65 @@ case "$1" in
         /usr/sbin/rfkill unblock bluetooth
     fi
 
-    # Check if kernel serdev already created hci0 (no hciattach needed)
+    # Wait briefly for serdev to finish initial probe
     sleep 2
+
+    # Check if kernel serdev already created hci0
     if hciconfig hci0 > /dev/null 2>&1; then
         echo "Bluetooth HCI device already present (kernel serdev)"
         hciconfig hci0 up 2>/dev/null
         exit 0
     fi
 
-    # Serdev didn't attach — try hciattach as fallback
-    find_hciattach
-    if [ -z "$HCIATTACH" ]; then
-        echo "Warning: hciattach not found, waiting for kernel to create hci0..."
-        # Wait longer for kernel serdev
-        tries=0
-        while [ $tries -lt 20 ]; do
-            if hciconfig hci0 > /dev/null 2>&1; then
-                echo "Bluetooth HCI device ready (kernel serdev, late)"
-                hciconfig hci0 up 2>/dev/null
-                exit 0
-            fi
-            tries=$((tries + 1))
-            sleep 1
-        done
-        echo "Error: No Bluetooth adapter found"
-        exit 1
+    # hci0 not found — likely stale chip state from power cycle.
+    # Do a hardware reset and re-probe.
+    echo "hci0 not found, attempting hardware reset..."
+    hw_reset_bt
+
+    if wait_for_hci0 10; then
+        echo "Bluetooth HCI device ready (after hw reset)"
+        hciconfig hci0 up 2>/dev/null
+        exit 0
     fi
 
-    # Wait for /dev/ttyAMA0
-    uart_tries=0
-    while [ $uart_tries -lt 10 ]; do
-        if [ -e /dev/ttyAMA0 ]; then
-            break
-        fi
-        # Also check if hci0 appeared while waiting (serdev late init)
-        if hciconfig hci0 > /dev/null 2>&1; then
-            echo "Bluetooth HCI device ready (kernel serdev)"
+    # Second attempt — longer reset pulse
+    echo "First reset failed, trying again with longer pulse..."
+    SERDEV_DEV=$(find_serdev_device)
+    if [ -n "$SERDEV_DEV" ] && [ -e "/sys/bus/serial/drivers/$SERDEV_DRIVER/$SERDEV_DEV" ]; then
+        echo "$SERDEV_DEV" > "/sys/bus/serial/drivers/$SERDEV_DRIVER/unbind" 2>/dev/null
+        sleep 0.3
+    fi
+    echo $BT_GPIO > /sys/class/gpio/export 2>/dev/null
+    echo out > /sys/class/gpio/gpio${BT_GPIO}/direction 2>/dev/null
+    echo 0 > /sys/class/gpio/gpio${BT_GPIO}/value 2>/dev/null
+    sleep 2
+    echo 1 > /sys/class/gpio/gpio${BT_GPIO}/value 2>/dev/null
+    sleep 1
+    echo $BT_GPIO > /sys/class/gpio/unexport 2>/dev/null
+    if [ -n "$SERDEV_DEV" ]; then
+        echo "$SERDEV_DEV" > "/sys/bus/serial/drivers/$SERDEV_DRIVER/bind" 2>/dev/null
+    fi
+
+    if wait_for_hci0 15; then
+        echo "Bluetooth HCI device ready (after second hw reset)"
+        hciconfig hci0 up 2>/dev/null
+        exit 0
+    fi
+
+    # Final fallback: try hciattach if ttyAMA0 is available
+    find_hciattach
+    if [ -n "$HCIATTACH" ] && [ -e /dev/ttyAMA0 ]; then
+        echo "Trying hciattach fallback..."
+        $HCIATTACH /dev/ttyAMA0 bcm43xx 921600 flow -
+        if wait_for_hci0 10; then
+            echo "Bluetooth HCI device ready (hciattach)"
             hciconfig hci0 up 2>/dev/null
             exit 0
         fi
-        uart_tries=$((uart_tries + 1))
-        sleep 1
-    done
-
-    if [ ! -e /dev/ttyAMA0 ]; then
-        echo "Warning: /dev/ttyAMA0 not available (kernel serdev may handle BT)"
-        # Final wait for hci0
-        tries=0
-        while [ $tries -lt 15 ]; do
-            if hciconfig hci0 > /dev/null 2>&1; then
-                echo "Bluetooth HCI device ready (kernel serdev)"
-                hciconfig hci0 up 2>/dev/null
-                exit 0
-            fi
-            tries=$((tries + 1))
-            sleep 1
-        done
-        echo "Error: No Bluetooth adapter found"
-        exit 1
     fi
 
-    # hciattach with retries
-    attach_ok=0
-    for attempt in 1 2 3; do
-        echo "hciattach attempt $attempt..."
-        $HCIATTACH /dev/ttyAMA0 bcm43xx 921600 flow -
-        sleep 2
-
-        tries=0
-        while [ $tries -lt 10 ]; do
-            if hciconfig hci0 > /dev/null 2>&1; then
-                attach_ok=1
-                break 2
-            fi
-            tries=$((tries + 1))
-            sleep 1
-        done
-
-        echo "hci0 not found after attempt $attempt, retrying..."
-        sleep 2
-    done
-
-    if [ "$attach_ok" -eq 1 ]; then
-        hciconfig hci0 up 2>/dev/null
-        echo "Bluetooth HCI device ready (hciattach)"
-    else
-        echo "Error: Bluetooth HCI device failed after 3 attempts"
-    fi
+    echo "Error: No Bluetooth adapter found after all attempts"
+    exit 1
     ;;
   stop)
     echo "Stopping Raspberry Pi Bluetooth..."
