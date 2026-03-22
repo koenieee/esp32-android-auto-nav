@@ -21,12 +21,6 @@ dtoverlay=dwc2,dr_mode=peripheral
 dtparam=spi=on
 dtoverlay=vc4-kms-v3d
 gpu_mem=64
-# Disable kernel serdev Bluetooth driver (hci_uart_bcm).
-# The serdev driver has no recovery for stale UART baudrate after hard power
-# cycle — the BCM43430 retains its previous session's high baudrate, and the
-# kernel's bcm_setup fails with tx timeouts. We use hciattach instead, with
-# a proper GPIO 42 hardware reset before init.
-dtparam=krnbt=off
 EOF
 
 # Copy to target boot as well for consistency
@@ -48,8 +42,9 @@ echo "tty1::respawn:/sbin/getty -L tty1 0 vt100" >> "${TARGET_DIR}/etc/inittab"
 # Remove USB gadget serial init script (not needed with keyboard+HDMI)
 rm -f "${TARGET_DIR}/etc/init.d/S30usb-gadget"
 
-# Keep S45rpi-bluetooth — with dtparam=krnbt=off, kernel serdev is disabled.
-# hciattach manages BT init with proper GPIO reset for reliable power-cycle boot.
+# Keep S45rpi-bluetooth — hciattach manages BT init with GPIO reset for power-cycle reliability.
+# Kernel serdev (CONFIG_SERIAL_DEV_BUS) is explicitly disabled in linux-gadget.config,
+# so hci_uart_bcm won't auto-probe and ttyAMA0 stays available as a char device.
 
 # Remove NetworkManager and ModemManager — we don't need them.
 # WiFi is managed by wpa_supplicant + P2P GO (S50wifi-p2p) for Android Auto.
