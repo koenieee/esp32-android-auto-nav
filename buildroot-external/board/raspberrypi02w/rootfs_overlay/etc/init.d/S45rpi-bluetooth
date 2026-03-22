@@ -1,44 +1,90 @@
 #!/bin/sh
 # Initialize Raspberry Pi Bluetooth (Zero 2 W / 3 / 4)
 # Attaches BCM43430 on ttyAMA0 to BlueZ via hciattach.
-# Must run BEFORE bluetoothd (which needs an HCI device).
+# Must run AFTER bluetoothd (S40) which needs to be ready for HCI devices.
+
+HCIATTACH=""
+
+find_hciattach() {
+    if [ -x /usr/bin/hciattach ]; then
+        HCIATTACH=/usr/bin/hciattach
+    elif [ -x /usr/libexec/bluetooth/hciattach ]; then
+        HCIATTACH=/usr/libexec/bluetooth/hciattach
+    else
+        echo "Error: hciattach not found"
+        return 1
+    fi
+}
 
 case "$1" in
   start)
     echo "Initializing Raspberry Pi Bluetooth..."
+
+    find_hciattach || exit 1
+
     # Ensure the device is unblocked
     if [ -x /usr/sbin/rfkill ]; then
         /usr/sbin/rfkill unblock bluetooth
     fi
 
-    # Attach the UART to the BlueZ stack
-    # BCM43430 on PL011 (ttyAMA0) at 921600 baud with flow control
-    if [ -x /usr/bin/hciattach ]; then
-        /usr/bin/hciattach /dev/ttyAMA0 bcm43xx 921600 flow -
-    elif [ -x /usr/libexec/bluetooth/hciattach ]; then
-        /usr/libexec/bluetooth/hciattach /dev/ttyAMA0 bcm43xx 921600 flow -
-    else
-        echo "Error: hciattach not found"
+    # Wait for /dev/ttyAMA0 to be ready
+    uart_tries=0
+    while [ $uart_tries -lt 15 ]; do
+        if [ -e /dev/ttyAMA0 ]; then
+            break
+        fi
+        uart_tries=$((uart_tries + 1))
+        sleep 1
+    done
+    if [ ! -e /dev/ttyAMA0 ]; then
+        echo "Error: /dev/ttyAMA0 did not appear"
         exit 1
     fi
 
-    # Wait for hci0 to appear (hciattach needs a moment to load firmware)
-    tries=0
-    while [ $tries -lt 10 ]; do
-        if hciconfig hci0 > /dev/null 2>&1; then
-            echo "Bluetooth HCI device ready"
-            break
-        fi
-        tries=$((tries + 1))
-        sleep 1
+    # Kill any stale hciattach from previous boot
+    killall hciattach 2>/dev/null
+    sleep 1
+
+    # Retry hciattach up to 3 times (firmware load can be flaky after reboot)
+    attach_ok=0
+    for attempt in 1 2 3; do
+        echo "hciattach attempt $attempt..."
+        $HCIATTACH /dev/ttyAMA0 bcm43xx 921600 flow -
+        sleep 2
+
+        # Check if hci0 appeared
+        tries=0
+        while [ $tries -lt 10 ]; do
+            if hciconfig hci0 > /dev/null 2>&1; then
+                attach_ok=1
+                break 2
+            fi
+            tries=$((tries + 1))
+            sleep 1
+        done
+
+        # hci0 didn't appear — kill and retry
+        echo "hci0 not found after attempt $attempt, retrying..."
+        killall hciattach 2>/dev/null
+        sleep 2
     done
+
+    if [ "$attach_ok" -eq 1 ]; then
+        # Bring interface up explicitly
+        hciconfig hci0 up 2>/dev/null
+        echo "Bluetooth HCI device ready (hci0)"
+    else
+        echo "Error: Bluetooth HCI device failed after 3 attempts"
+    fi
     ;;
   stop)
     echo "Stopping Raspberry Pi Bluetooth..."
+    hciconfig hci0 down 2>/dev/null
     killall hciattach 2>/dev/null
     ;;
   restart|reload)
     "$0" stop
+    sleep 1
     "$0" start
     ;;
   *)
