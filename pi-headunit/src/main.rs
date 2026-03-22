@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::StreamExt;
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use android_auto::{
@@ -331,6 +332,11 @@ fn read_wifi_ap_info() -> Option<(String, String, String)> {
 
 // --- Touch polling task ---
 
+/// HSP Headset UUID — we register this so Android recognizes us as a car device.
+const HSP_HS_UUID: u128 = 0x00001108_0000_1000_8000_00805f9b34fb;
+/// HSP Audio Gateway UUID — we connect to this on the phone to trigger AA discovery.
+const HSP_AG_UUID: u128 = 0x00001112_0000_1000_8000_00805f9b34fb;
+
 async fn touch_poll_task(
     display: Arc<Mutex<spi_display::DisplayLink>>,
     message_tx: mpsc::Sender<SendableAndroidAutoMessage>,
@@ -388,6 +394,135 @@ async fn touch_poll_task(
     }
 }
 
+/// Register HSP Headset profile and handle incoming HSP connections.
+/// This makes the phone recognize us as a car/headset device.
+/// The ProfileHandle must be kept alive — dropping it unregisters the profile.
+async fn register_hsp_profile(session: &bluer::Session) -> Result<bluer::rfcomm::ProfileHandle> {
+    let hsp_profile = bluer::rfcomm::Profile {
+        uuid: bluer::Uuid::from_u128(HSP_HS_UUID),
+        name: Some("HSP HS".to_string()),
+        role: Some(bluer::rfcomm::Role::Server),
+        require_authentication: Some(true),
+        auto_connect: Some(true),
+        ..Default::default()
+    };
+
+    let handle = session
+        .register_profile(hsp_profile)
+        .await
+        .context("Failed to register HSP HS profile")?;
+
+    log::info!("HSP Headset profile registered (phone will see us as car device)");
+    Ok(handle)
+}
+
+/// Background task: accept HSP connections (just log, no real audio).
+async fn hsp_accept_task(mut handle: bluer::rfcomm::ProfileHandle) {
+    loop {
+        match handle.next().await {
+            Some(req) => {
+                log::info!("HSP: incoming connection from phone (accepting)");
+                match req.accept() {
+                    Ok(_stream) => log::info!("HSP: connection accepted"),
+                    Err(e) => log::warn!("HSP: accept failed: {}", e),
+                }
+            }
+            None => {
+                log::info!("HSP: profile handle closed");
+                break;
+            }
+        }
+    }
+}
+
+/// Background task: periodically try connecting to paired phones' HSP AG.
+/// This triggers the phone to check our SDP records and discover the AA RFCOMM service.
+async fn device_connector_task(adapter: bluer::Adapter) {
+    let hsp_ag_uuid = bluer::Uuid::from_u128(HSP_AG_UUID);
+
+    // Wait for profiles to be fully registered
+    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+    log::info!("Device connector: starting paired-device connection loop");
+
+    loop {
+        if let Ok(addrs) = adapter.device_addresses().await {
+            for addr in addrs {
+                if let Ok(device) = adapter.device(addr) {
+                    let paired = device.is_paired().await.unwrap_or(false);
+                    let connected = device.is_connected().await.unwrap_or(false);
+
+                    if paired && !connected {
+                        log::info!("Device connector: connecting to paired device {}", addr);
+                        match device.connect().await {
+                            Ok(()) => log::info!("Device connector: connected to {}", addr),
+                            Err(e) => {
+                                log::debug!("Device connector: connect {} failed: {}", addr, e);
+                                continue;
+                            }
+                        }
+                    }
+
+                    if paired && device.is_connected().await.unwrap_or(false) {
+                        // Try to connect HSP AG — triggers AA discovery on phone
+                        match device.connect_profile(&hsp_ag_uuid).await {
+                            Ok(()) => {
+                                log::info!(
+                                    "Device connector: HSP AG connected to {} (AA discovery triggered)",
+                                    addr
+                                );
+                            }
+                            Err(e) => {
+                                log::debug!("Device connector: HSP AG {} — {}", addr, e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
+    }
+}
+
+/// Background task: try connecting to WiFi Direct clients on port 5277.
+/// This is the "developer mode" fallback — phone runs "Head Unit Server"
+/// and listens on TCP 5277. We connect directly, bypassing Bluetooth.
+async fn developer_mode_probe_task() {
+    // Wait for WiFi P2P to be fully up and a client to connect
+    tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
+    log::info!("Developer mode probe: watching for WiFi Direct clients");
+
+    loop {
+        // Read DHCP leases to find connected clients
+        if let Ok(content) = tokio::fs::read_to_string("/var/lib/misc/dnsmasq.leases").await {
+            for line in content.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 3 {
+                    let ip = parts[2];
+                    // Try connecting to phone's head unit server
+                    match tokio::time::timeout(
+                        tokio::time::Duration::from_secs(2),
+                        tokio::net::TcpStream::connect(format!("{}:5277", ip)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_stream)) => {
+                            log::info!(
+                                "Developer mode: phone head unit server found at {}:5277!",
+                                ip
+                            );
+                            // TODO: hand off to android-auto TCP transport
+                        }
+                        Ok(Err(_)) | Err(_) => {}
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+    }
+}
+
 // --- Main ---
 
 #[tokio::main]
@@ -441,8 +576,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        // Adapter settings (powered, pairable, discoverable, alias) persist in BlueZ
-        // across D-Bus sessions, so they remain even after we drop this session.
+        // Adapter settings persist in BlueZ across D-Bus sessions.
         log::info!("Dropping temporary bluer session before bluetooth-rust init");
     }
 
@@ -470,6 +604,35 @@ async fn main() -> Result<()> {
             )
         })
         .context("No Bluetooth adapter found")?;
+    log::info!("Bluetooth address: {}", bt_address);
+
+    // --- HSP Headset profile + device connector ---
+    // Create a persistent bluer session (NO agent — bluetooth-rust owns the agent).
+    // This session registers HSP HS so phones recognize us as a car, and
+    // actively connects HSP AG to trigger Android Auto discovery.
+    let persist_session = bluer::Session::new()
+        .await
+        .context("Failed to create persistent BlueZ session")?;
+    let persist_adapter = persist_session
+        .default_adapter()
+        .await
+        .context("No Bluetooth adapter for HSP")?;
+
+    // Register HSP Headset profile
+    match register_hsp_profile(&persist_session).await {
+        Ok(hsp_handle) => {
+            tokio::spawn(hsp_accept_task(hsp_handle));
+        }
+        Err(e) => {
+            log::warn!("HSP profile registration failed (non-fatal): {}", e);
+        }
+    }
+
+    // Start device connector (connects HSP AG to trigger AA on paired phones)
+    tokio::spawn(device_connector_task(persist_adapter));
+
+    // Start developer mode probe (checks WiFi clients for phone head unit server)
+    tokio::spawn(developer_mode_probe_task());
     log::info!("Bluetooth address: {}", bt_address);
 
     // Handle passkey requests automatically (auto-accept for head unit use)
