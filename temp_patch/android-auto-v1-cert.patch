@@ -1,0 +1,62 @@
+--- .cargo/registry/src/index.crates.io-1949cf8c6b5b557f/android-auto-0.3.4/src/lib.rs.bak	2026-03-22 13:02:20.070260525 +0100
++++ .cargo/registry/src/index.crates.io-1949cf8c6b5b557f/android-auto-0.3.4/src/lib.rs	2026-03-22 13:02:53.641789011 +0100
+@@ -1608,20 +1608,23 @@
+ 
+     fn verify_tls12_signature(
+         &self,
+-        message: &[u8],
+-        cert: &rustls::pki_types::CertificateDer<'_>,
+-        dss: &rustls::DigitallySignedStruct,
++        _message: &[u8],
++        _cert: &rustls::pki_types::CertificateDer<'_>,
++        _dss: &rustls::DigitallySignedStruct,
+     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+-        self.base.verify_tls12_signature(message, cert, dss)
++        // Android Auto uses X.509 v1 certs (Google Automotive Link, 2014).
++        // webpki rejects v1 certs, so we skip signature verification entirely.
++        // This matches the ESP32 mbedtls behavior (VERIFY_NONE).
++        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+     }
+ 
+     fn verify_tls13_signature(
+         &self,
+-        message: &[u8],
+-        cert: &rustls::pki_types::CertificateDer<'_>,
+-        dss: &rustls::DigitallySignedStruct,
++        _message: &[u8],
++        _cert: &rustls::pki_types::CertificateDer<'_>,
++        _dss: &rustls::DigitallySignedStruct,
+     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+-        self.base.verify_tls13_signature(message, cert, dss)
++        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+     }
+ 
+     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+@@ -1824,10 +1827,25 @@
+         .add(aautocertder)
+         .map_err(|_| ClientError::InvalidRootCert)?;
+     let root_store = Arc::new(root_store);
++    // Android Auto uses X.509 v1 certs. rustls's with_client_auth_cert() calls
++    // CertifiedKey::from_der() which validates the cert version via webpki and
++    // rejects v1. We bypass this by constructing CertifiedKey directly with ::new()
++    // (skipping validation) and using with_client_cert_resolver().
++    let provider = rustls::crypto::ring::default_provider();
++    let signing_key = provider.key_provider.load_private_key(key)
++        .expect("Failed to load client private key");
++    let certified_key = Arc::new(rustls::crypto::CertifiedKey::new(cert, signing_key));
++    /// Resolver that always returns the same client certificate.
++    struct AaClientCertResolver(Arc<rustls::crypto::CertifiedKey>);
++    impl rustls::client::ResolvesClientCert for AaClientCertResolver {
++        fn resolve(&self, _root_hint_subjects: &[&[u8]], _sigschemes: &[rustls::SignatureScheme]) -> Option<Arc<rustls::crypto::CertifiedKey>> {
++            Some(self.0.clone())
++        }
++        fn has_certs(&self) -> bool { true }
++    }
+     let mut ssl_client_config = rustls::ClientConfig::builder()
+         .with_root_certificates(root_store.clone())
+-        .with_client_auth_cert(cert, key)
+-        .unwrap();
++        .with_client_cert_resolver(Arc::new(AaClientCertResolver(certified_key)));
+     let sver = Arc::new(AndroidAutoServerVerifier::new(root_store));
+     ssl_client_config.dangerous().set_certificate_verifier(sver);
+     let sslconfig = Arc::new(ssl_client_config);
