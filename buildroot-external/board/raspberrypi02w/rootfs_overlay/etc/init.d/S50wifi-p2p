@@ -185,6 +185,34 @@ PORT=5277
 EOF
     mv "${WIFI_INFO}.tmp" "$WIFI_INFO"
 
+    # Activate WPS PBC on the P2P group interface so phones can connect
+    echo "Activating WPS PBC on $p2p_if..."
+    wpa_cli -i "$p2p_if" wps_pbc
+    sleep 1
+
+    # Start event listener on wlan0 to auto-accept future PBC requests
+    if [ -x /etc/wpa_supplicant/p2p-action.sh ]; then
+        wpa_cli -i "$IFACE" -a /etc/wpa_supplicant/p2p-action.sh -B
+        echo "P2P event listener started (auto-accept WPS PBC)"
+    fi
+
+    # Also monitor the P2P group interface for WPS/STA events
+    if [ -x /etc/wpa_supplicant/p2p-action.sh ]; then
+        wpa_cli -i "$p2p_if" -a /etc/wpa_supplicant/p2p-action.sh -B
+        echo "P2P group event listener started on $p2p_if"
+    fi
+
+    # Background re-activation: wps_pbc expires after 120s, re-issue periodically
+    (while true; do
+        sleep 100
+        if [ -f "$P2P_STATE" ]; then
+            pif=$(cat "$P2P_STATE")
+            wpa_cli -i "$pif" wps_pbc > /dev/null 2>&1
+        else
+            break
+        fi
+    done) &
+
     echo "WiFi Direct P2P ready: SSID=$ssid on $p2p_if ($P2P_IP:5277)"
 }
 
@@ -197,6 +225,9 @@ stop() {
         rm -f "$DNSMASQ_PID"
     fi
 
+    # Stop wpa_cli event listeners
+    killall wpa_cli 2>/dev/null
+
     # Remove P2P group
     if [ -f "$P2P_STATE" ]; then
         local p2p_if=$(cat "$P2P_STATE")
@@ -206,7 +237,7 @@ stop() {
 
     killall wpa_supplicant 2>/dev/null
 
-    rm -f "$DNSMASQ_CONF" "$WIFI_INFO"
+    rm -f "$DNSMASQ_CONF" "$WIFI_INFO" /tmp/p2p-events.log
 }
 
 case "$1" in
