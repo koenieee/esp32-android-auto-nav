@@ -495,18 +495,17 @@ async fn main() -> Result<()> {
         }
     });
 
-    // WiFi AP details — read from /tmp/wifi-ap-info written by S50wifi-ap init script.
-    // hostapd creates a standard WiFi AP (not P2P/Direct — reference AA implementations
-    // all use standard AP mode, which is simpler and more compatible).
+    // WiFi credentials — read from /tmp/wifi-ap-info written by S50wifi-p2p init script.
+    // WiFi Direct P2P GO creates a DIRECT-xx SSID with a random passphrase.
     // We start with placeholder credentials, then update asynchronously.
     let network_info = Arc::new(RwLock::new(NetworkInformation {
-        ssid: "AndroidAutoWiFi".to_string(),
-        psk: "androidauto123".to_string(),
+        ssid: "DIRECT-AAHead".to_string(),
+        psk: "androidauto".to_string(),
         mac_addr: bt_address.clone(),
-        ip: "192.168.43.1".to_string(),
+        ip: "192.168.4.1".to_string(),
         port: 5277,
         security_mode: android_auto::Bluetooth::SecurityMode::WPA2_PERSONAL,
-        ap_type: android_auto::Bluetooth::AccessPointType::STATIC,
+        ap_type: android_auto::Bluetooth::AccessPointType::DYNAMIC,
     }));
 
     let network_update = network_info.clone();

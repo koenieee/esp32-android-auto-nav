@@ -1,0 +1,227 @@
+#!/bin/sh
+#
+# S50wifi-p2p — WiFi Direct P2P Group Owner for Android Auto wireless
+#
+# Creates an autonomous P2P Group Owner (GO) so the phone can connect
+# via WiFi Direct without losing its existing WiFi/cellular connection.
+#
+# Reference: https://raspberrypi.stackexchange.com/questions/117238
+#
+# Requires wpa_supplicant compiled with CONFIG_CTRL_IFACE and CONFIG_P2P.
+#
+
+IFACE="wlan0"
+P2P_IP="192.168.4.1"
+DNSMASQ_PID="/var/run/dnsmasq-p2p.pid"
+DNSMASQ_CONF="/tmp/dnsmasq-p2p.conf"
+P2P_STATE="/tmp/p2p-group-iface"
+WIFI_INFO="/tmp/wifi-ap-info"
+
+wait_for_interface() {
+    local tries=0
+    while [ $tries -lt 30 ]; do
+        if ip link show "$IFACE" > /dev/null 2>&1; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+get_p2p_iface() {
+    ip -o link show 2>/dev/null | grep -o 'p2p-[^ :@]*' | head -1
+}
+
+start() {
+    echo "Setting up WiFi Direct P2P Group Owner..."
+
+    # Unblock WiFi radio
+    if [ -x /usr/sbin/rfkill ]; then
+        /usr/sbin/rfkill unblock wifi
+    fi
+
+    # Wait for wlan0 (brcmfmac module may load late)
+    if ! wait_for_interface; then
+        echo "ERROR: $IFACE did not appear after 30s"
+        exit 1
+    fi
+
+    # Ensure the ctrl_interface directory exists
+    mkdir -p /var/run/wpa_supplicant
+
+    # Kill any stale wpa_supplicant
+    killall wpa_supplicant 2>/dev/null
+    sleep 1
+
+    # Start wpa_supplicant with P2P support
+    echo "Starting wpa_supplicant with P2P support..."
+    wpa_supplicant -B -i "$IFACE" -D nl80211 -c /etc/wpa_supplicant.conf
+    if [ $? -ne 0 ]; then
+        echo "ERROR: wpa_supplicant failed to start"
+        echo "Checking if ctrl_interface is compiled in..."
+        wpa_cli -i "$IFACE" status 2>&1 || true
+        exit 1
+    fi
+
+    # Wait for wpa_supplicant control interface to be ready
+    local wpa_tries=0
+    while [ $wpa_tries -lt 10 ]; do
+        if wpa_cli -i "$IFACE" status > /dev/null 2>&1; then
+            echo "wpa_supplicant control interface ready"
+            break
+        fi
+        wpa_tries=$((wpa_tries + 1))
+        sleep 1
+    done
+
+    if ! wpa_cli -i "$IFACE" status > /dev/null 2>&1; then
+        echo "ERROR: wpa_supplicant control interface not responding"
+        exit 1
+    fi
+
+    # Remove any existing P2P group first
+    local existing_p2p=$(get_p2p_iface)
+    if [ -n "$existing_p2p" ]; then
+        echo "Removing existing P2P group: $existing_p2p"
+        wpa_cli -i "$IFACE" p2p_group_remove "$existing_p2p" 2>/dev/null
+        sleep 1
+    fi
+
+    # Create P2P autonomous group owner
+    # freq=2437 = channel 6 (2.4GHz, widely compatible)
+    echo "Creating P2P autonomous Group Owner..."
+    wpa_cli -i "$IFACE" p2p_group_add persistent freq=2437
+
+    # Wait for the P2P group interface to appear
+    local tries=0
+    local p2p_if=""
+    while [ $tries -lt 20 ]; do
+        p2p_if=$(get_p2p_iface)
+        if [ -n "$p2p_if" ]; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    if [ -z "$p2p_if" ]; then
+        echo "ERROR: P2P group interface did not appear after 20s"
+        echo "wpa_cli status:"
+        wpa_cli -i "$IFACE" status 2>&1 || true
+        echo "iw dev output:"
+        iw dev 2>&1 || true
+        exit 1
+    fi
+
+    echo "$p2p_if" > "$P2P_STATE"
+    echo "P2P Group Owner interface: $p2p_if"
+
+    # Wait for the P2P group to be fully configured
+    local ssid=""
+    local passphrase=""
+    local cred_tries=0
+    while [ $cred_tries -lt 15 ]; do
+        # Get SSID from p2p interface status
+        ssid=$(wpa_cli -i "$p2p_if" status 2>/dev/null | grep '^ssid=' | cut -d= -f2-)
+
+        # Get passphrase — p2p_get_passphrase is the reliable method
+        passphrase=$(wpa_cli -i "$p2p_if" p2p_get_passphrase 2>/dev/null | grep -v "^FAIL" | grep -v "^>" | grep -v "^Selected" | head -1)
+        if [ -z "$passphrase" ]; then
+            passphrase=$(wpa_cli -i "$p2p_if" status 2>/dev/null | grep '^passphrase=' | cut -d= -f2-)
+        fi
+
+        if [ -n "$ssid" ] && [ -n "$passphrase" ]; then
+            break
+        fi
+        cred_tries=$((cred_tries + 1))
+        sleep 1
+    done
+
+    if [ -z "$ssid" ] || [ -z "$passphrase" ]; then
+        echo "ERROR: Failed to get P2P credentials after 15 attempts"
+        echo "  ssid='$ssid' passphrase='$passphrase'"
+        echo "  wpa_cli -i $p2p_if status:"
+        wpa_cli -i "$p2p_if" status 2>/dev/null || true
+        # Don't exit — BT can still work, just WiFi won't
+    fi
+
+    echo "P2P SSID: $ssid"
+
+    # Get BSSID of the P2P interface
+    local bssid=$(ip link show "$p2p_if" 2>/dev/null | grep link/ether | awk '{print $2}')
+
+    # Assign static IP to the P2P interface
+    ip addr add "$P2P_IP/24" dev "$p2p_if" 2>/dev/null || true
+    ip link set "$p2p_if" up
+
+    # Create dnsmasq config for DHCP on the P2P interface
+    cat > "$DNSMASQ_CONF" <<EOF
+interface=$p2p_if
+bind-interfaces
+dhcp-range=192.168.4.10,192.168.4.50,12h
+dhcp-option=3,$P2P_IP
+dhcp-option=6,$P2P_IP
+no-resolv
+EOF
+
+    # Start dnsmasq as DHCP server for P2P clients
+    dnsmasq --conf-file="$DNSMASQ_CONF" --pid-file="$DNSMASQ_PID" &
+    sleep 1
+
+    if [ -f "$DNSMASQ_PID" ]; then
+        echo "DHCP server running on $p2p_if (PID $(cat $DNSMASQ_PID))"
+    fi
+
+    # Write WiFi details atomically for pi-headunit to read
+    cat > "${WIFI_INFO}.tmp" <<EOF
+SSID=$ssid
+PSK=$passphrase
+BSSID=$bssid
+IP=$P2P_IP
+PORT=5277
+EOF
+    mv "${WIFI_INFO}.tmp" "$WIFI_INFO"
+
+    echo "WiFi Direct P2P ready: SSID=$ssid on $p2p_if ($P2P_IP:5277)"
+}
+
+stop() {
+    echo "Stopping WiFi Direct P2P..."
+
+    # Stop dnsmasq
+    if [ -f "$DNSMASQ_PID" ]; then
+        kill "$(cat $DNSMASQ_PID)" 2>/dev/null
+        rm -f "$DNSMASQ_PID"
+    fi
+
+    # Remove P2P group
+    if [ -f "$P2P_STATE" ]; then
+        local p2p_if=$(cat "$P2P_STATE")
+        wpa_cli -i "$IFACE" p2p_group_remove "$p2p_if" 2>/dev/null || true
+        rm -f "$P2P_STATE"
+    fi
+
+    killall wpa_supplicant 2>/dev/null
+
+    rm -f "$DNSMASQ_CONF" "$WIFI_INFO"
+}
+
+case "$1" in
+    start)
+        start
+        ;;
+    stop)
+        stop
+        ;;
+    restart|reload)
+        stop
+        sleep 1
+        start
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        exit 1
+esac
+
+exit $?

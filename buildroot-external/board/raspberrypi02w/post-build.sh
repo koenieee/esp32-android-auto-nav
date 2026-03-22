@@ -50,7 +50,7 @@ rm -f "${TARGET_DIR}/etc/init.d/S30usb-gadget"
 # Buildroot doesn't clean up deselected packages from the target, so we do it here.
 rm -f "${TARGET_DIR}/etc/init.d/S45network-manager"
 rm -f "${TARGET_DIR}/etc/init.d/S44modem-manager"
-rm -f "${TARGET_DIR}/etc/init.d/S50wifi-p2p"
+rm -f "${TARGET_DIR}/etc/init.d/S50wifi-ap"
 rm -f "${TARGET_DIR}/usr/sbin/NetworkManager"
 rm -f "${TARGET_DIR}/usr/bin/nmcli"
 rm -f "${TARGET_DIR}/usr/bin/nmtui"
