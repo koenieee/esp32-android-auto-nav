@@ -7,7 +7,7 @@ case "$1" in
     echo "Starting pi-headunit..."
     # Use --dummy if no ESP32 is connected (skip SPI, log-only display)
     # Remove --dummy once the ESP32 display is wired up
-    RUST_LOG=info /usr/bin/pi-headunit --hdmi </dev/null >/dev/tty1 2>&1 &
+    RUST_LOG=info /usr/bin/pi-headunit --hdmi </dev/null >/var/log/pi-headunit.log 2>&1 &
     echo $! > "$PIDFILE"
     ;;
   stop)

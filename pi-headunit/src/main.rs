@@ -151,9 +151,18 @@ impl AndroidAutoMainTrait for PiHeadUnit {
 #[async_trait]
 impl AndroidAutoVideoChannelTrait for PiHeadUnit {
     async fn receive_video(&self, data: Vec<u8>, _timestamp: Option<u64>) {
+        static FRAME_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = FRAME_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 5 || n % 300 == 0 {
+            log::info!("Video data #{}: {} bytes", n, data.len());
+        }
+
         let mut decoder = self.decoder.lock().await;
         match decoder.decode(&data) {
             Ok(Some(rgb565_frame)) => {
+                if n < 5 || n % 300 == 0 {
+                    log::info!("Decoded frame #{}: {} bytes RGB565", n, rgb565_frame.len());
+                }
                 let frame = rgb565_frame.to_vec();
                 drop(decoder);
                 let mut display = self.display.lock().await;
@@ -167,7 +176,11 @@ impl AndroidAutoVideoChannelTrait for PiHeadUnit {
     }
 
     async fn setup_video(&self) -> Result<(), ()> {
-        log::info!("Video channel setup");
+        log::info!("Video channel setup — signalling focus ready");
+        // Pre-signal focus so the crate's wait_for_focus() unblocks immediately.
+        // The phone expects VideoFocusIndication right after SetupResponse.
+        self.has_focus.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.focus_notify.notify_one();
         Ok(())
     }
 

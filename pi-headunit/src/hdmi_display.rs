@@ -42,6 +42,20 @@ impl HdmiDisplay {
 
         let fd = file.as_raw_fd();
 
+        // Switch VT to graphics mode to stop the text console from overwriting fb
+        // KD_GRAPHICS = 0x01, KDSETMODE = 0x4B3A
+        if let Ok(tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty1") {
+            unsafe {
+                libc::ioctl(tty.as_raw_fd(), 0x4B3A, 0x01 as libc::c_int);
+            }
+            log::info!("Switched /dev/tty1 to graphics mode");
+        }
+        // Also hide the cursor: write ESC[?25l to tty1
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty1") {
+            use std::io::Write;
+            let _ = tty.write_all(b"\x1b[?25l");
+        }
+
         // fb_var_screeninfo is 160 bytes; we only need the first few fields
         let mut vinfo = [0u8; 160];
         // fb_fix_screeninfo: id[16] + smem_start(8) + smem_len(4) + type(4) + type_aux(4) +
