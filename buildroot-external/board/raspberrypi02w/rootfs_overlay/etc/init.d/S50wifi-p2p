@@ -47,6 +47,12 @@ start() {
         return 1
     fi
 
+    # Disable WiFi power save — reduces firmware overhead and crash risk
+    iw dev "$IFACE" set power_save off 2>/dev/null || true
+
+    # Set regulatory domain to avoid "Country code IOVAR" errors
+    iw reg set NL 2>/dev/null || true
+
     # Ensure the ctrl_interface directory exists
     mkdir -p /var/run/wpa_supplicant
 
@@ -115,6 +121,14 @@ start() {
 
     echo "$p2p_if" > "$P2P_STATE"
     echo "P2P Group Owner interface: $p2p_if"
+
+    # Disable power save on P2P interface too
+    iw dev "$p2p_if" set power_save off 2>/dev/null || true
+
+    # Stop background scanning on wlan0 — P2P GO is up, we don't need to scan.
+    # This reduces firmware IE parsing overhead (brcm_parse_vndr_ie spam).
+    wpa_cli -i "$IFACE" scan_interval 65535 2>/dev/null || true
+    wpa_cli -i "$IFACE" p2p_stop_find 2>/dev/null || true
 
     # Wait for the P2P group to be fully configured
     local ssid=""
