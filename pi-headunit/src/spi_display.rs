@@ -1,7 +1,7 @@
 //! SPI master driver for communicating with the ESP32 display.
 //!
 //! Uses Linux spidev to send display strips and receive touch events.
-//! Supports a Mock mode for testing without hardware.
+//! Supports Mock and HDMI framebuffer modes for testing without hardware.
 
 use anyhow::{Context, Result};
 use rppal::gpio::{Gpio, InputPin, Level};
@@ -9,10 +9,12 @@ use spidev::{SpiModeFlags, Spidev, SpidevOptions, SpidevTransfer};
 use std::time::{Duration, Instant};
 
 use spi_protocol::{self as proto, TouchAction};
+use crate::hdmi_display::HdmiDisplay;
 
-/// Wrapper enum to support both Real SPI and Mock display modes.
+/// Wrapper enum to support SPI, HDMI framebuffer, and Mock display modes.
 pub enum DisplayLink {
     Spi(SpiDisplayLink),
+    Fb(HdmiDisplay),
     Mock(MockDisplayLink),
 }
 
@@ -22,15 +24,31 @@ impl DisplayLink {
         Ok(Self::Spi(SpiDisplayLink::new(spi_device)?))
     }
 
+    /// Create a new HDMI framebuffer display link.
+    pub fn new_fb(fb_path: &str) -> Result<Self> {
+        Ok(Self::Fb(HdmiDisplay::new(fb_path)?))
+    }
+
     /// Create a new mock display link (logs to stdout, no hardware).
     pub fn new_mock() -> Self {
         Self::Mock(MockDisplayLink::new())
     }
 
-    /// Check if the display (ESP32) is ready to receive data.
+    /// Return the native output dimensions for this display.
+    /// The VideoDecoder should be initialised with these dimensions.
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Spi(_)  => (proto::DISPLAY_WIDTH as u32, proto::DISPLAY_HEIGHT as u32),
+            Self::Fb(_)   => (crate::hdmi_display::HDMI_VIDEO_W, crate::hdmi_display::HDMI_VIDEO_H),
+            Self::Mock(_) => (proto::DISPLAY_WIDTH as u32, proto::DISPLAY_HEIGHT as u32),
+        }
+    }
+
+    /// Check if the display is ready to receive data.
     pub fn is_ready(&self) -> bool {
         match self {
-            Self::Spi(inner) => inner.is_ready(),
+            Self::Spi(inner)  => inner.is_ready(),
+            Self::Fb(inner)   => inner.is_ready(),
             Self::Mock(inner) => inner.is_ready(),
         }
     }
@@ -38,15 +56,17 @@ impl DisplayLink {
     /// Wait until the display is ready (with timeout).
     pub fn wait_ready(&self, timeout_ms: u64) -> bool {
         match self {
-            Self::Spi(inner) => inner.wait_ready(timeout_ms),
+            Self::Spi(inner)  => inner.wait_ready(timeout_ms),
+            Self::Fb(inner)   => inner.wait_ready(timeout_ms),
             Self::Mock(inner) => inner.wait_ready(timeout_ms),
         }
     }
 
-    /// Send a full frame of RGB565 pixels.
+    /// Send a full frame of RGB565 pixels at the display's native dimensions.
     pub fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
         match self {
-            Self::Spi(inner) => inner.send_frame(frame),
+            Self::Spi(inner)  => inner.send_frame(frame),
+            Self::Fb(inner)   => inner.send_frame(frame),
             Self::Mock(inner) => inner.send_frame(frame),
         }
     }
@@ -54,7 +74,8 @@ impl DisplayLink {
     /// Fill the screen with a solid color.
     pub fn fill_color(&mut self, color: u16) -> Result<()> {
         match self {
-            Self::Spi(inner) => inner.fill_color(color),
+            Self::Spi(inner)  => inner.fill_color(color),
+            Self::Fb(inner)   => { inner.fill_color(color); Ok(()) }
             Self::Mock(inner) => inner.fill_color(color),
         }
     }
@@ -62,7 +83,8 @@ impl DisplayLink {
     /// Poll for touch events.
     pub fn poll_touch(&mut self) -> Result<Option<(TouchAction, u16, u16)>> {
         match self {
-            Self::Spi(inner) => inner.poll_touch(),
+            Self::Spi(inner)  => inner.poll_touch(),
+            Self::Fb(inner)   => inner.poll_touch(),
             Self::Mock(inner) => inner.poll_touch(),
         }
     }

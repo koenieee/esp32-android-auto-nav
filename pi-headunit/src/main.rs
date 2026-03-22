@@ -35,6 +35,7 @@ use bluetooth_rust::{BluetoothAdapterTrait, MessageToBluetoothHost};
 
 mod spi_display;
 mod video;
+mod hdmi_display;
 
 use spi_protocol::TouchAction;
 
@@ -80,11 +81,13 @@ impl PiHeadUnit {
         sensors.insert(Wifi::sensor_type::Enum::DRIVING_STATUS);
         sensors.insert(Wifi::sensor_type::Enum::NIGHT_DATA);
 
+        let (out_w, out_h) = display.dimensions();
+        let decoder = video::VideoDecoder::new_with_size(out_w, out_h)
+            .expect("creating video decoder");
+
         Self {
             display: Arc::new(Mutex::new(display)),
-            decoder: Arc::new(Mutex::new(
-                video::VideoDecoder::new().expect("creating video decoder"),
-            )),
+            decoder: Arc::new(Mutex::new(decoder)),
             video_config: VideoConfiguration {
                 resolution: Wifi::video_resolution::Enum::_480p,
                 fps: Wifi::video_fps::Enum::_30,
@@ -614,10 +617,13 @@ async fn main() -> Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     let use_dummy = args.iter().any(|arg| arg == "--dummy");
+    let use_hdmi  = args.iter().any(|arg| arg == "--hdmi");
 
     log::info!("=== Pi Zero 2 W Android Auto Head Unit ===");
     if use_dummy {
         log::info!("Display: DUMMY MODE (logging only, no SPI)");
+    } else if use_hdmi {
+        log::info!("Display: HDMI framebuffer (/dev/fb0) — 800×480 debug output");
     } else {
         log::info!("Display: WT32-SC01 Plus (480×320) via SPI");
     }
@@ -776,6 +782,9 @@ async fn main() -> Result<()> {
     // Retry loop for SPI device (it might not be ready immediately at boot)
     let display = if use_dummy {
         spi_display::DisplayLink::new_mock()
+    } else if use_hdmi {
+        spi_display::DisplayLink::new_fb("/dev/fb0")
+            .context("Failed to open /dev/fb0")?
     } else {
         loop {
             match spi_display::DisplayLink::new_spi("/dev/spidev0.0") {
@@ -788,11 +797,15 @@ async fn main() -> Result<()> {
         }
     };
 
-    log::info!("Waiting for ESP32 display...");
-    if !display.wait_ready(5000) {
-        log::warn!("ESP32 READY pin not detected — proceeding anyway");
+    if use_hdmi {
+        log::info!("HDMI framebuffer ready");
+    } else {
+        log::info!("Waiting for ESP32 display...");
+        if !display.wait_ready(5000) {
+            log::warn!("ESP32 READY pin not detected — proceeding anyway");
+        }
+        log::info!("ESP32 display ready");
     }
-    log::info!("ESP32 display ready");
 
     let setup = android_auto::setup();
 

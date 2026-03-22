@@ -16,8 +16,6 @@ async-trait = "0.1"
 # H.264 decode — Hardware Accelerated
 # We use ffmpeg-next (safe bindings for ffmpeg) to access V4L2 M2M
 ffmpeg-next = "6.1"
-# ffmpeg-next = "7.0"
-# openh264 = "0.6" # Disabled in favor of hardware decode
 
 # SPI master interface to ESP32 display
 spidev = "0.6"
@@ -39,3 +37,6 @@ bluer = { version = "0.17", features = ["bluetoothd"] }
 
 # Shared SPI protocol
 spi-protocol = { path = "../spi-protocol" }
+
+# Linux syscalls (framebuffer mmap)
+libc = "0.2"
