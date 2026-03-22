@@ -21,6 +21,11 @@ dtoverlay=dwc2,dr_mode=peripheral
 dtparam=spi=on
 dtoverlay=vc4-kms-v3d
 gpu_mem=64
+# Swap BT to mini UART (ttyS0), freeing PL011 (ttyAMA0) for GPIO header.
+# hciattach manages BT on ttyS0 with GPIO 42 reset for power-cycle reliability.
+dtoverlay=miniuart-bt
+# Fix mini UART clock — without this, baud rate drifts with CPU frequency
+core_freq=250
 EOF
 
 # Copy to target boot as well for consistency

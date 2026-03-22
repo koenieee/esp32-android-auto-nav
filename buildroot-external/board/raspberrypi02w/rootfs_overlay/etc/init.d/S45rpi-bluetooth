@@ -1,15 +1,12 @@
 #!/bin/sh
 # Initialize Raspberry Pi Bluetooth (Zero 2 W)
 #
-# With dtparam=krnbt=off, the kernel serdev driver is disabled.
-# We manage BT init entirely from userspace via hciattach.
-#
-# On hard power cycle, the BCM43430 retains the previous session's
-# high UART baudrate. We toggle GPIO 42 (BT_REG_ON) to hardware-reset
-# the chip back to default baudrate before running hciattach.
+# With dtoverlay=miniuart-bt, BT is on the mini UART (/dev/ttyS0).
+# We manage BT init from userspace via hciattach with GPIO 42 reset
+# to handle stale baudrate after hard power cycles.
 
 BT_GPIO=42
-UART=/dev/ttyAMA0
+UART=/dev/ttyS0
 HCIATTACH=""
 
 find_hciattach() {
@@ -89,7 +86,7 @@ case "$1" in
     attach_ok=0
     for attempt in 1 2 3; do
         echo "hciattach attempt $attempt..."
-        $HCIATTACH $UART bcm43xx 921600 flow - &
+        $HCIATTACH $UART bcm43xx 460800 flow - &
         HCIPID=$!
         sleep 3
 
