@@ -668,7 +668,16 @@ async fn developer_mode_probe_task() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format(|buf, record| {
+            use std::io::Write;
+            let ts = buf.timestamp_seconds();
+            let line = format!("[{} {}] {}", ts, record.level(), record.args());
+            hdmi_display::push_osd_line(&line);
+            writeln!(buf, "{}", line)
+        })
+        .init();
+    hdmi_display::init_osd_logger();
 
     let args: Vec<String> = std::env::args().collect();
     let use_dummy = args.iter().any(|arg| arg == "--dummy");
