@@ -337,6 +337,63 @@ const HSP_HS_UUID: u128 = 0x00001108_0000_1000_8000_00805f9b34fb;
 /// HSP Audio Gateway UUID — we connect to this on the phone to trigger AA discovery.
 const HSP_AG_UUID: u128 = 0x00001112_0000_1000_8000_00805f9b34fb;
 
+/// X.509 v3 self-signed certificate for the head unit (TLS client cert).
+/// The android-auto crate's built-in cert is v1 which newer rustls rejects.
+const HU_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIIDvzCCAqegAwIBAgIUbYQAHNiY5daKeqWyAhCPlBuY9YcwDQYJKoZIhvcNAQEL
+BQAwbjELMAkGA1UEBhMCVVMxEzARBgNVBAgMCkNhbGlmb3JuaWExFjAUBgNVBAcM
+DU1vdW50YWluIFZpZXcxHzAdBgNVBAoMFkdvb2dsZSBBdXRvbW90aXZlIExpbmsx
+ETAPBgNVBAMMCEhlYWRVbml0MCAXDTI2MDMyMjEwNDY1MVoYDzIwNTMwODA3MTA0
+NjUxWjBuMQswCQYDVQQGEwJVUzETMBEGA1UECAwKQ2FsaWZvcm5pYTEWMBQGA1UE
+BwwNTW91bnRhaW4gVmlldzEfMB0GA1UECgwWR29vZ2xlIEF1dG9tb3RpdmUgTGlu
+azERMA8GA1UEAwwISGVhZFVuaXQwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEK
+AoIBAQC0+aABP5+l2ecIlwezilVDideRgQ12YnlFOYuOY4LNBitWBn63ypFt6z7f
+8MypXQ2jIjG4SpDQw6CkAk/ykm/XYl0kl1G5wrrwam9PiBXYVHlrdfmeVC14rkqL
+maVhVy1WIS54txPafAUL3KRzdayJzNqHrKEmiqndMTirJ3Lof8Z8BoFjPf0wzBq2
+DFWEJ0uVnNL3oQ8+eUHADe6Sf4J6snCwpNlJiowpB+8ulWYtTvgLXsejoqyTviD4
+MxDpdX32eSuwTawNpaQr6ZdATTUslPaCz8JRMMMpnxEgyZgUK2kbhRKee0ZjVZkS
+0l3ubiQ/ewoOWYiH9tVh3DbIsac/AgMBAAGjUzBRMB0GA1UdDgQWBBSaoHCgeRbp
+hPA58Vr4irT6C7YNqTAfBgNVHSMEGDAWgBSaoHCgeRbphPA58Vr4irT6C7YNqTAP
+BgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCibFfar9mOk2+MPEO5
+e1db/cO3eYPMODXg8/c5WY0kXo687rXKD1HW0i6Yke49pGFFP6fQUKOuqqWnrkiR
+9hxPahQSd68DRmB+xDGDN+zP/QuU+6G9T8y6m5LfvhateLs99e7PYrSTgfWVJ7c6
+jbjbpxX86R8Feam14lnCWdFtGs38gLNc+UnG3ycnhF/IvZQ7Ee6Uf/2flil4Cppi
+PRVdTgvyOuLcgp5EU1kKXaq9ScbHTK4+Ew2ioiTOMy4Sj6NMiIoGxqfWCalGgvQw
+y7oqNxfYbrwiBGbFy/CXIXbG0nJ4ZXNBrh0E/zWixG0hdk+4wT0DAKrdfJwZHlSD
+B0Xm
+-----END CERTIFICATE-----
+";
+
+const HU_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC0+aABP5+l2ecI
+lwezilVDideRgQ12YnlFOYuOY4LNBitWBn63ypFt6z7f8MypXQ2jIjG4SpDQw6Ck
+Ak/ykm/XYl0kl1G5wrrwam9PiBXYVHlrdfmeVC14rkqLmaVhVy1WIS54txPafAUL
+3KRzdayJzNqHrKEmiqndMTirJ3Lof8Z8BoFjPf0wzBq2DFWEJ0uVnNL3oQ8+eUHA
+De6Sf4J6snCwpNlJiowpB+8ulWYtTvgLXsejoqyTviD4MxDpdX32eSuwTawNpaQr
+6ZdATTUslPaCz8JRMMMpnxEgyZgUK2kbhRKee0ZjVZkS0l3ubiQ/ewoOWYiH9tVh
+3DbIsac/AgMBAAECggEABaNNL8dv+CESCHt5WvIxS88B2d+VBXN15wku5tBaJSb5
+t06xKJVKneED7sK4AtgKR7hrUhwd5322BcX+AEboQw57wQW8dGFeT4URU1SgUZf4
+HGKVfzA3e8NPloptKNt9ZxSA4nPZo3x/mmn/mYqN8Hu4Rx0X/B+6a6X6kk0X+v7f
+8OCpzMpY5uQqcMjfRpZtsWcdWQ3alXZAXGBNuqwbGL/POy/9F/1tBHQVPjD4qz4o
+zf687qQ2tezVNWFB4cE7ZdWMLOvLujdOmMrNQ4Rldjm8LYvEaserBFVLagnspRQm
+XvWnsOAYA4YXgVjy5hqa6ZDKQShO2IdCcLrdiDi5EQKBgQDlZ6U+qqv057NBPauZ
+ikNXsicu8qL28gpMkeuXrSgS4Vwv5NTuCkbU65pB/ab1H59lN6e2hK6UG92Bvj2c
+IbMZaOtZYW2xHq0AkwQ9/j7REsX+wlyRkoiUIjbhGpEr4BgF7N5rLQzx4tqisu2M
+mP2gCvuSo9UnpWuedilMtOCeKQKBgQDJ9KomvpISKUgppBlW2x+6OzaaF7vPaJ/h
+lTQBgoPPdIbH1tGY6W8kDMPwiCHzo4u06cHRSvJBE5Up4Oq5PZFY139xSGZwoRnj
+6KJidHaB3XjmtKDrdkwssC5/xVo7wvW9UoI1xniKzQmGTnMkyyg/zjgEm/mIMZER
+5A2+7uD3JwKBgQC6prD5ow4UTu03mQDlBW0zjj15Ymwb9uVQVa3VlEq1ye0i/tIM
++AmXtjalmMdeTCN5zGXGCICu+1kn9mzUe0ro0sgiyjXg1e+3NudNtW7Q17CHTwbY
+XtyHgqsaTm5tv4BsWcTCeT4+FPEFTgYfzl8V97mnH2wQPPSqUsPZqJXVuQKBgFHP
+Hq4bPKjGuEjGBM2+bhfOrMu3GYlnZHzJKAwEhsie94o0Zyt+RFtiIG1rd/VuJsXe
+e3kA1ymteRtB1VO8sQhAI4wMPBMb75T3Q/CGJQtuX+909Ert3OWtaOixVWAoFcvf
+hIesImB3togFd3dMJL3UF7UmSer1yUJqE3do5RC5AoGBAJ9Q8HXZwuQmRWV6jAbq
+JUJj5W5Go9/ZEzaXHv8knmnTU+Dz159V8ANhJ3gK50ddzaOXzp0cXuplqm4S6cMe
+ZB05uZNxQjpUBwREOQzdzOU5gyFLJ+5uUJB1GceLrX2lPpHyQ2+aU3skdGlWp51Y
+FSm9vU9qLrc51FmLZ7ZsxOz5
+-----END PRIVATE KEY-----
+";
+
 async fn touch_poll_task(
     display: Arc<Mutex<spi_display::DisplayLink>>,
     message_tx: mpsc::Sender<SendableAndroidAutoMessage>,
@@ -440,47 +497,77 @@ async fn hsp_accept_task(mut handle: bluer::rfcomm::ProfileHandle) {
 async fn device_connector_task(adapter: bluer::Adapter) {
     let hsp_ag_uuid = bluer::Uuid::from_u128(HSP_AG_UUID);
 
-    // Wait for profiles to be fully registered
-    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+    // Wait for profiles to be fully registered and BT to stabilize
+    tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
     log::info!("Device connector: starting paired-device connection loop");
 
+    let mut attempt = 0u32;
     loop {
+        attempt += 1;
         if let Ok(addrs) = adapter.device_addresses().await {
             for addr in addrs {
                 if let Ok(device) = adapter.device(addr) {
                     let paired = device.is_paired().await.unwrap_or(false);
+                    if !paired {
+                        continue;
+                    }
+
                     let connected = device.is_connected().await.unwrap_or(false);
 
-                    if paired && !connected {
-                        log::info!("Device connector: connecting to paired device {}", addr);
-                        match device.connect().await {
-                            Ok(()) => log::info!("Device connector: connected to {}", addr),
-                            Err(e) => {
-                                log::debug!("Device connector: connect {} failed: {}", addr, e);
-                                continue;
+                    if !connected {
+                        // Only try connecting on first few attempts, then back off
+                        if attempt <= 3 {
+                            log::info!("Device connector: connecting to paired device {}", addr);
+                            match tokio::time::timeout(
+                                tokio::time::Duration::from_secs(5),
+                                device.connect(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    log::info!("Device connector: connected to {}", addr);
+                                }
+                                Ok(Err(e)) => {
+                                    log::debug!("Device connector: connect {} failed: {}", addr, e);
+                                    continue;
+                                }
+                                Err(_) => {
+                                    log::debug!("Device connector: connect {} timed out", addr);
+                                    continue;
+                                }
                             }
+                        } else {
+                            continue;
                         }
                     }
 
-                    if paired && device.is_connected().await.unwrap_or(false) {
-                        // Try to connect HSP AG — triggers AA discovery on phone
-                        match device.connect_profile(&hsp_ag_uuid).await {
-                            Ok(()) => {
-                                log::info!(
-                                    "Device connector: HSP AG connected to {} (AA discovery triggered)",
-                                    addr
-                                );
-                            }
-                            Err(e) => {
-                                log::debug!("Device connector: HSP AG {} — {}", addr, e);
-                            }
+                    // Device is connected — try HSP AG to trigger AA discovery
+                    match tokio::time::timeout(
+                        tokio::time::Duration::from_secs(5),
+                        device.connect_profile(&hsp_ag_uuid),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            log::info!(
+                                "Device connector: HSP AG connected to {} (AA discovery triggered)",
+                                addr
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            log::debug!("Device connector: HSP AG {} — {}", addr, e);
+                        }
+                        Err(_) => {
+                            log::debug!("Device connector: HSP AG {} timed out", addr);
                         }
                     }
                 }
             }
         }
 
-        tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
+        // Exponential backoff: 20s, 20s, 20s, 40s, 60s, 60s...
+        let delay = if attempt <= 3 { 20 } else { 60.min(20 * (attempt - 2)) };
+        tokio::time::sleep(tokio::time::Duration::from_secs(delay as u64)).await;
     }
 }
 
@@ -731,7 +818,10 @@ async fn main() -> Result<()> {
             native_media: false,
             hide_clock: None,
         },
-        custom_certificate: None,
+        custom_certificate: Some((
+            HU_CERTIFICATE.as_bytes().to_vec(),
+            HU_PRIVATE_KEY.as_bytes().to_vec(),
+        )),
     };
 
     tokio::spawn(touch_poll_task(display_clone, message_tx));
