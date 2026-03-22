@@ -211,8 +211,38 @@ impl AndroidAutoSensorTrait for PiHeadUnit {
 
     async fn start_sensor(
         &self,
-        _sensor: Wifi::sensor_type::Enum,
+        sensor: Wifi::sensor_type::Enum,
     ) -> Result<(), ()> {
+        log::info!("Sensor start requested: {:?}", sensor);
+
+        let mut indication = Wifi::SensorEventIndication::new();
+
+        match sensor {
+            Wifi::sensor_type::Enum::DRIVING_STATUS => {
+                // UNRESTRICTED = 0 allows video, keyboard, voice, full UI
+                let mut ds = Wifi::DrivingStatus::new();
+                ds.set_status(0); // DrivingStatusEnum::UNRESTRICTED
+                indication.driving_status.push(ds);
+                log::info!("Sending DRIVING_STATUS = UNRESTRICTED (video + full input allowed)");
+            }
+            Wifi::sensor_type::Enum::NIGHT_DATA => {
+                // Report day mode (is_night = false)
+                let mut nm = Wifi::NightMode::new();
+                nm.set_is_night(false);
+                indication.night_mode.push(nm);
+                log::info!("Sending NIGHT_DATA = day mode");
+            }
+            _ => {
+                log::info!("Unhandled sensor type: {:?}", sensor);
+                return Ok(());
+            }
+        }
+
+        let msg = AndroidAutoMessage::Sensor(indication).sendable();
+        if self.message_tx.send(msg).await.is_err() {
+            log::warn!("Failed to send sensor event — channel closed");
+        }
+
         Ok(())
     }
 }
@@ -252,12 +282,24 @@ impl AndroidAutoAudioInputTrait for PiHeadUnit {
 
 #[async_trait]
 impl AndroidAutoNavigationTrait for PiHeadUnit {
-    async fn turn_indication(&self, _event: Wifi::NavigationTurnEvent) {}
+    async fn turn_indication(&self, event: Wifi::NavigationTurnEvent) {
+        let dir = format!("{:?}", event.maneuverDirection());
+        let typ = format!("{:?}", event.maneuverType());
+        let street = event.street_name();
+        log::info!("🧭 Turn: {} {} onto \"{}\"", dir, typ, street);
+    }
 
-    async fn distance_indication(&self, _event: Wifi::NavigationDistanceEvent) {}
+    async fn distance_indication(&self, event: Wifi::NavigationDistanceEvent) {
+        let meters = event.meters();
+        let secs   = event.timeToStepSeconds();
+        let unit   = format!("{:?}", event.distanceUnit());
+        log::info!("🧭 Distance: {}m to next step (~{}s) [unit: {}]", meters, secs, unit);
+    }
 
     // Note: typo in the crate's trait definition ("nagivation")
-    async fn nagivation_status(&self, _status: Wifi::NavigationStatus) {}
+    async fn nagivation_status(&self, status: Wifi::NavigationStatus) {
+        log::info!("🧭 Nav status: {:?}", status.status());
+    }
 }
 
 // --- Bluetooth + Wireless trait implementations ---
