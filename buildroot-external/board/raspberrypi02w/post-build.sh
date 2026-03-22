@@ -45,6 +45,20 @@ rm -f "${TARGET_DIR}/etc/init.d/S30usb-gadget"
 # Keep S45rpi-bluetooth — hciattach is needed to attach BCM43430 on ttyAMA0 to BlueZ.
 # (Kernel serdev would need CONFIG_SERIAL_DEV_BUS + CONFIG_BT_BCM which we don't set.)
 
+# Remove NetworkManager and ModemManager — we don't need them.
+# wpa_supplicant is managed directly by S50wifi-p2p for WiFi Direct P2P.
+# Buildroot doesn't clean up deselected packages from the target, so we do it here.
+rm -f "${TARGET_DIR}/etc/init.d/S45network-manager"
+rm -f "${TARGET_DIR}/etc/init.d/S44modem-manager"
+rm -f "${TARGET_DIR}/usr/sbin/NetworkManager"
+rm -f "${TARGET_DIR}/usr/bin/nmcli"
+rm -f "${TARGET_DIR}/usr/bin/nmtui"
+rm -rf "${TARGET_DIR}/etc/NetworkManager"
+rm -rf "${TARGET_DIR}/usr/lib/NetworkManager"
+rm -rf "${TARGET_DIR}/var/lib/NetworkManager"
+rm -f "${TARGET_DIR}/usr/sbin/ModemManager"
+rm -rf "${TARGET_DIR}/usr/lib/ModemManager"
+
 # Remove broken clm_blob if present (BCM43430 doesn't use one)
 rm -f "${TARGET_DIR}/lib/firmware/brcm/brcmfmac43430-sdio.clm_blob"
 
