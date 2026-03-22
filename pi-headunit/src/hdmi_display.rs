@@ -61,6 +61,16 @@ fn read_osd_lines() -> Vec<String> {
     Vec::new()
 }
 
+/// Cheap check: how many lines are buffered (no allocation).
+fn osd_line_count() -> usize {
+    if let Ok(buf) = OSD_LOG.lock() {
+        if let Some(ref q) = *buf {
+            return q.len();
+        }
+    }
+    0
+}
+
 // Instead of a massive const table, render each character from a procedural match.
 // This covers the printable ASCII range with readable glyphs.
 
@@ -168,6 +178,10 @@ pub struct HdmiDisplay {
     fb_ptr: *mut u8,
     fb_size: usize,
     _file: std::fs::File,
+    /// Frame counter for OSD throttling
+    frame_count: u64,
+    /// Last OSD line count (detect changes)
+    last_osd_len: usize,
 }
 
 // Safe: we own the mmap exclusively and access it only from send_frame
@@ -244,11 +258,11 @@ impl HdmiDisplay {
         let x_offset = xres.saturating_sub(HDMI_VIDEO_W) / 2;
         let y_offset = yres.saturating_sub(HDMI_VIDEO_H) / 2;
 
-        Ok(Self { fb_width: xres, fb_height: yres, bpp, line_length, x_offset, y_offset, fb_ptr, fb_size, _file: file })
+        Ok(Self { fb_width: xres, fb_height: yres, bpp, line_length, x_offset, y_offset, fb_ptr, fb_size, _file: file, frame_count: 0, last_osd_len: 0 })
     }
 
     /// Blit an RGB565 frame (HDMI_VIDEO_W × HDMI_VIDEO_H) onto the framebuffer,
-    /// then draw log overlay below the video area.
+    /// then periodically draw log overlay below the video area.
     pub fn send_frame(&mut self, data: &[u8]) -> Result<()> {
         let w = HDMI_VIDEO_W.min(self.fb_width.saturating_sub(self.x_offset)) as usize;
         let h = HDMI_VIDEO_H.min(self.fb_height.saturating_sub(self.y_offset)) as usize;
@@ -261,8 +275,13 @@ impl HdmiDisplay {
             }
         }
 
-        // Draw OSD log below the video area
-        self.draw_osd();
+        // Throttle OSD: redraw every 60 frames (~2s) or when new log lines appear
+        self.frame_count += 1;
+        let cur_len = osd_line_count();
+        if self.frame_count % 60 == 0 || cur_len != self.last_osd_len {
+            self.last_osd_len = cur_len;
+            self.draw_osd();
+        }
 
         Ok(())
     }
@@ -389,20 +408,25 @@ impl HdmiDisplay {
         let max_chars = ((self.fb_width as usize).saturating_sub(osd_left)) / FONT_W;
         let ll = self.line_length as usize;
 
-        // Clear OSD region: dark semi-transparent background
-        let bg_pixel: [u8; 4] = [0x20, 0x10, 0x10, 0xFF]; // very dark blue-ish
+        // Clear OSD region with fast row-fill
+        let row_bytes = max_chars * FONT_W * 4;
+        // Pre-build one row of dark background pixels
+        let mut bg_row = vec![0u8; row_bytes];
+        for i in (0..row_bytes).step_by(4) {
+            bg_row[i]     = 0x20; // B
+            bg_row[i + 1] = 0x10; // G
+            bg_row[i + 2] = 0x10; // R
+            bg_row[i + 3] = 0xFF; // A
+        }
         for row in 0..osd_h {
             let y = osd_top + row;
             if y >= self.fb_height as usize {
                 break;
             }
-            let row_start = y * ll + osd_left * 4;
-            for col in 0..(max_chars * FONT_W) {
-                let off = row_start + col * 4;
-                if off + 4 <= self.fb_size {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bg_pixel.as_ptr(), self.fb_ptr.add(off), 4);
-                    }
+            let off = y * ll + osd_left * 4;
+            if off + row_bytes <= self.fb_size {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bg_row.as_ptr(), self.fb_ptr.add(off), row_bytes);
                 }
             }
         }
