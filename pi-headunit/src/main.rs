@@ -273,13 +273,52 @@ impl AndroidAutoWirelessTrait for PiHeadUnit {
         &self,
         suggestions: &bluetooth_rust::BluetoothRfcommProfileSettings,
     ) -> Result<bluetooth_rust::BluetoothRfcommProfile, String> {
-        // Override authorization: bluetooth-rust's agent doesn't implement
-        // AuthorizeService, so BlueZ silently rejects RFCOMM connections
-        // when require_authorization is true. Pairing already authenticates.
         let mut settings = suggestions.clone();
         settings.authorize = Some(false);
+        // Provide explicit SDP record — BlueZ auto-generated records lack the
+        // BrowseGroupList (0x0005), making the service invisible to SDP browsing.
+        // The phone's Android Auto app won't find the RFCOMM service without it.
+        settings.sdp_record = Some(format!(
+            r#"<?xml version="1.0" encoding="UTF-8" ?>
+<record>
+  <attribute id="0x0001">
+    <sequence>
+      <uuid value="{uuid}"/>
+    </sequence>
+  </attribute>
+  <attribute id="0x0004">
+    <sequence>
+      <sequence>
+        <uuid value="0x0100"/>
+      </sequence>
+      <sequence>
+        <uuid value="0x0003"/>
+        <uint8 value="{channel:#04x}"/>
+      </sequence>
+    </sequence>
+  </attribute>
+  <attribute id="0x0005">
+    <sequence>
+      <uuid value="0x1002"/>
+    </sequence>
+  </attribute>
+  <attribute id="0x0009">
+    <sequence>
+      <sequence>
+        <uuid value="0x1101"/>
+        <uint16 value="0x0102"/>
+      </sequence>
+    </sequence>
+  </attribute>
+  <attribute id="0x0100">
+    <text value="Android Auto Wireless"/>
+  </attribute>
+</record>"#,
+            uuid = settings.uuid,
+            channel = settings.channel.unwrap_or(22),
+        ));
         log::info!(
-            "Registering BT RFCOMM profile: UUID={}, channel={:?}",
+            "Registering BT RFCOMM profile: UUID={}, channel={:?}, with explicit SDP record",
             settings.uuid,
             settings.channel
         );
