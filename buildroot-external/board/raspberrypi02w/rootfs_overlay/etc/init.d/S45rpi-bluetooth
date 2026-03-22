@@ -1,7 +1,7 @@
 #!/bin/sh
 # Initialize Raspberry Pi Bluetooth (Zero 2 W / 3 / 4)
-# Attaches BCM43430 on ttyAMA0 to BlueZ via hciattach.
-# Must run AFTER bluetoothd (S40) which needs to be ready for HCI devices.
+# The kernel serdev driver may auto-attach BCM43430 on ttyAMA0.
+# If not, we use hciattach as fallback.
 
 HCIATTACH=""
 
@@ -10,9 +10,6 @@ find_hciattach() {
         HCIATTACH=/usr/bin/hciattach
     elif [ -x /usr/libexec/bluetooth/hciattach ]; then
         HCIATTACH=/usr/libexec/bluetooth/hciattach
-    else
-        echo "Error: hciattach not found"
-        return 1
     fi
 }
 
@@ -20,39 +17,78 @@ case "$1" in
   start)
     echo "Initializing Raspberry Pi Bluetooth..."
 
-    find_hciattach || exit 1
-
     # Ensure the device is unblocked
     if [ -x /usr/sbin/rfkill ]; then
         /usr/sbin/rfkill unblock bluetooth
     fi
 
-    # Wait for /dev/ttyAMA0 to be ready
+    # Check if kernel serdev already created hci0 (no hciattach needed)
+    sleep 2
+    if hciconfig hci0 > /dev/null 2>&1; then
+        echo "Bluetooth HCI device already present (kernel serdev)"
+        hciconfig hci0 up 2>/dev/null
+        exit 0
+    fi
+
+    # Serdev didn't attach — try hciattach as fallback
+    find_hciattach
+    if [ -z "$HCIATTACH" ]; then
+        echo "Warning: hciattach not found, waiting for kernel to create hci0..."
+        # Wait longer for kernel serdev
+        tries=0
+        while [ $tries -lt 20 ]; do
+            if hciconfig hci0 > /dev/null 2>&1; then
+                echo "Bluetooth HCI device ready (kernel serdev, late)"
+                hciconfig hci0 up 2>/dev/null
+                exit 0
+            fi
+            tries=$((tries + 1))
+            sleep 1
+        done
+        echo "Error: No Bluetooth adapter found"
+        exit 1
+    fi
+
+    # Wait for /dev/ttyAMA0
     uart_tries=0
-    while [ $uart_tries -lt 15 ]; do
+    while [ $uart_tries -lt 10 ]; do
         if [ -e /dev/ttyAMA0 ]; then
             break
+        fi
+        # Also check if hci0 appeared while waiting (serdev late init)
+        if hciconfig hci0 > /dev/null 2>&1; then
+            echo "Bluetooth HCI device ready (kernel serdev)"
+            hciconfig hci0 up 2>/dev/null
+            exit 0
         fi
         uart_tries=$((uart_tries + 1))
         sleep 1
     done
+
     if [ ! -e /dev/ttyAMA0 ]; then
-        echo "Error: /dev/ttyAMA0 did not appear"
+        echo "Warning: /dev/ttyAMA0 not available (kernel serdev may handle BT)"
+        # Final wait for hci0
+        tries=0
+        while [ $tries -lt 15 ]; do
+            if hciconfig hci0 > /dev/null 2>&1; then
+                echo "Bluetooth HCI device ready (kernel serdev)"
+                hciconfig hci0 up 2>/dev/null
+                exit 0
+            fi
+            tries=$((tries + 1))
+            sleep 1
+        done
+        echo "Error: No Bluetooth adapter found"
         exit 1
     fi
 
-    # Kill any stale hciattach from previous boot
-    killall hciattach 2>/dev/null
-    sleep 1
-
-    # Retry hciattach up to 3 times (firmware load can be flaky after reboot)
+    # hciattach with retries
     attach_ok=0
     for attempt in 1 2 3; do
         echo "hciattach attempt $attempt..."
         $HCIATTACH /dev/ttyAMA0 bcm43xx 921600 flow -
         sleep 2
 
-        # Check if hci0 appeared
         tries=0
         while [ $tries -lt 10 ]; do
             if hciconfig hci0 > /dev/null 2>&1; then
@@ -63,16 +99,13 @@ case "$1" in
             sleep 1
         done
 
-        # hci0 didn't appear — kill and retry
         echo "hci0 not found after attempt $attempt, retrying..."
-        killall hciattach 2>/dev/null
         sleep 2
     done
 
     if [ "$attach_ok" -eq 1 ]; then
-        # Bring interface up explicitly
         hciconfig hci0 up 2>/dev/null
-        echo "Bluetooth HCI device ready (hci0)"
+        echo "Bluetooth HCI device ready (hciattach)"
     else
         echo "Error: Bluetooth HCI device failed after 3 attempts"
     fi
@@ -80,7 +113,6 @@ case "$1" in
   stop)
     echo "Stopping Raspberry Pi Bluetooth..."
     hciconfig hci0 down 2>/dev/null
-    killall hciattach 2>/dev/null
     ;;
   restart|reload)
     "$0" stop

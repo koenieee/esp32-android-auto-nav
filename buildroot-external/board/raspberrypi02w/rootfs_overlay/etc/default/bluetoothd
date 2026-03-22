@@ -1,0 +1,5 @@
+# bluetoothd arguments
+# --compat: Enable legacy SDP server (required for RFCOMM SDP records)
+# --noplugin=sap: Disable SIM Access Profile (not needed, avoids errors)
+# -n: Don't daemonize (init script handles backgrounding)
+BLUETOOTHD_ARGS="-n --compat --noplugin=sap"
